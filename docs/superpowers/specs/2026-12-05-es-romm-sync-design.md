@@ -1,0 +1,202 @@
+# es-romm-sync: design
+
+- Date: 2026-12-05
+- Status: draft, awaiting review
+- Name: `es-romm-sync` is a working name and will be replaced. It is kept in one constant and the Cargo package name.
+
+## 1. Goal
+
+Play any game in a self-hosted RomM library from ES-DE without copying the library to the device first. Every RomM game is listed in ES-DE. The first time you press Play, the game downloads (with a progress screen) and then launches. Saves sync through RomM.
+
+**Audience.** A polished, open-source tool for SteamOS and EmuDeck users. Setup, docs and releases matter as much as features. It is built against the author's own setup first: ASUS ROG Ally, SteamOS, EmuDeck, ES-DE, Decky, a library of 1000+ games, and a RomM 5.4.1 server. Other ES-DE platforms (Windows, Android, macOS) are a later goal, added if people ask for them. The core stays platform-agnostic so that remains possible.
+
+**Why not the alternatives.**
+- Adding every game as a non-Steam shortcut clutters the Steam library. That's the Tender approach.
+- Decky download plugins mean leaving ES-DE to download first.
+- [RomM-ES](https://github.com/WirlyWirly/RomM-ES) uses the same placeholder idea, but runs through a `game-start` hook. That means: no progress UI (ES-DE looks frozen), it can't cancel a launch or change which file is launched, it needs pip on SteamOS, it breaks when a RomM ID changes, and it has no multi-disc support, no cache management and no save sync.
+- [es-de-romm](https://github.com/BlizzHacker/es-de-romm) forks ES-DE itself.
+
+## 2. Scope of v1
+
+In scope:
+1. Sync the RomM library into ES-DE: placeholder files, `gamelist.xml` entries, cover art.
+2. Download on launch through a wrapper around each launch command.
+3. A full-screen progress window you can use with a gamepad, with cancel.
+4. Archives (zip/7z) and multi-disc/multi-file games (`.m3u`).
+5. Storage management: a size limit, removing least-recently-played games first, pinned games, manual delete.
+6. Save sync through RomM's device sync API. RetroArch saves go through RomM's RetroArch Cloud Sync (WebDAV) endpoint.
+7. Reporting play sessions to RomM.
+8. `setup`, `doctor` and `uninstall` commands, plus a systemd user timer for periodic sync.
+
+Out of scope for v1 (possible later): Decky plugin UI, AUR, Flathub, Windows/Android/macOS, uploading ROMs to RomM, patches and hacks, PC/Windows games, any ES-DE fork.
+
+## 3. Key decisions and evidence
+
+### 3.1 Launch interception: wrapper in ES-DE `custom_systems` (approach B)
+
+Each system's launch command in `~/ES-DE/custom_systems/es_systems.xml` gets a prefix:
+
+```
+<command label="Gambatte">/home/deck/.local/bin/es-romm-sync launch %ROM% -- %EMULATOR_RETROARCH% -L %CORE_RETROARCH%/gambatte_libretro.so %ROM%</command>
+```
+
+Evidence from the spike (ES-DE source, `es-app/src/FileData.cpp`):
+- `findEmulator()` finds `%EMULATOR_…%` with `command.find()` and replaces it in place, so the variable doesn't need to be the first token. ES-DE expands every variable before running the command, so the wrapper receives the final, expanded emulator command line.
+- On Linux, ES-DE waits for the launched process to exit unless RunInBackground is set, so the wrapper sees the session end.
+- A custom `<system>` entry **replaces the whole built-in entry with the same name**. To wrap a system we copy its full built-in definition, including every alternative-emulator command, and add the prefix to each. On the AppImage the built-in `resources/systems/linux/es_systems.xml` is inside the AppImage and is read from there.
+
+Approaches considered and rejected:
+- `game-start` hook: it can't cancel a launch or change which file is launched. It is kept in mind only as a possible safety net.
+- Forking ES-DE: too much upkeep, and users would have to give up the official ES-DE.
+
+**Risk: EmuDeck owns that file.** From EmuDeck's `functions/ToolScripts/emuDeckESDE.sh`: `ESDE_init`, `ESDE_resetConfig` and `ESDE_refreshCustomEmus` overwrite `custom_systems/es_systems.xml` (keeping a `.bak`), and `ESDE_update` patches entries into it (BigPEmu, Cemu, Model2, Xenia, Yuzu, Citron and others). Mitigations:
+- Adding the wrapper is **safe to repeat** and **preserves EmuDeck's own entries**, which get wrapped too.
+- Every `sync` run and `doctor` checks the wrapper and re-adds it if it's missing.
+- Unmanaged files are never removed.
+- `uninstall` strips only our prefix.
+
+### 3.2 RomM 5.4.1 features we rely on
+
+From the source at tag `5.4.1` (`backend/endpoints/`):
+
+| Need | Endpoint(s) |
+|---|---|
+| Auth without a password on the device | `POST /api/client-tokens/{id}/pair` creates a pairing code in the web UI. `POST /api/client-tokens/exchange` swaps that code for a token on the device. |
+| Device identity | `POST /api/devices` registers the device. Saves and tokens can be linked to a device. |
+| Library | `/api/platforms`, `/api/roms` (paged), `/api/roms/{id}`, `GET`/`HEAD /api/roms/{id}/content/{file_name}` to download the whole game (`HEAD` gives the size before downloading), `GET /api/roms/{id}/files` and `/api/roms/{id}/files/content/{file_name}` to list and download the files of a multi-file game, and `GET /api/roms/by-hash` to re-link a game whose RomM ID changed. |
+| Media | Cover URLs from the ROM details. |
+| Save sync | `POST /api/sync/negotiate`: the client sends its saves (rom_id, slot, content_hash) and the server returns operations (upload / download / conflict / delete / no_op). Then `POST /api/saves` (upload, with `device_id`, `slot`, `content_hash`), `GET /api/saves/{id}/content`, `POST /api/saves/{id}/downloaded`, and `POST /api/sync/sessions/{id}/complete`. Saves we want kept in sync use the stable slot `autosave`; saves with no slot are treated as archive copies. |
+| RetroArch saves | `/retroarch/…` is a WebDAV server for RetroArch's built-in Cloud Sync. |
+| Play time | `POST /api/play-sessions` |
+
+The exact request and response shapes are confirmed against the live 5.4.1 OpenAPI schema (`/api/openapi.json`) in the first implementation task, and saved as test data.
+
+### 3.3 Stack
+Rust, a single binary. egui (eframe) plus gilrs for the window. SQLite (rusqlite, bundled) for state. reqwest (rustls) for HTTP. quick-xml for ES-DE files. `cargo zigbuild` targets x86_64-unknown-linux-gnu with an old glibc baseline. It isn't static musl, because eframe has to load the system's graphics libraries at runtime.
+
+## 4. Architecture
+
+A single binary, `es-romm-sync`, with the subcommands `setup`, `sync`, `launch`, `doctor`, `cache`, `uninstall` and `status`. Modules:
+
+| Module | Job | Depends on |
+|---|---|---|
+| `config` | Loads and validates `~/.config/es-romm-sync/config.toml`: RomM URL, token reference, storage limit, platform allow-list, platform-mapping overrides. | none |
+| `romm` | Typed RomM API client: auth/pairing, devices, platforms, ROMs (paged), file list, downloads with HTTP Range resume, saves, sync negotiation, play sessions. Has no ES-DE knowledge. | `config` |
+| `esde` | Path discovery (EmuDeck layout first, then the ES-DE default `~/ES-DE` and `~/ROMs`). Platform slug → ES-DE system mapping table. Reads the built-in `es_systems.xml`. Adds and removes the wrapper. Merges `gamelist.xml`. Places media in `downloaded_media/<system>/covers/`. Detects whether ES-DE is running. | none |
+| `state` | The SQLite database at `~/.local/share/es-romm-sync/state.db`. Per game: RomM ID, platform, file names, hashes, placeholder path, status (`remote` / `downloading` / `local` / `linked-local`), size, last played, pinned, pending uploads. The single source of truth for the link between a file and a RomM entry. | none |
+| `placeholder` | Writes, reads and detects placeholder files. | none |
+| `sync` | Compares RomM and `state`, then creates, updates or removes placeholders, gamelist entries and media. Only changes are applied. Re-adds the wrapper. | `romm`, `esde`, `state`, `placeholder` |
+| `fetch` | Downloads a game into place: resume, hash check, unpacking, `.m3u` creation, atomic rename. | `romm`, `state`, `cache` |
+| `cache` | Space accounting and removal of least-recently-played games. Pinned games and the game being launched are never removed. A removed game turns back into a placeholder. | `state`, `placeholder` |
+| `saves` | Builds the local list of saves for a game and its emulator, runs sync negotiation, and carries out the operations. Has a per-emulator save-location table. RetroArch is handled through Cloud Sync config (see §6). | `romm`, `state` |
+| `launch` | The wrapper: pass-through check, fetch, saves before play, start the emulator and wait, saves after play, play session report. | `fetch`, `saves`, `ui`, `state` |
+| `ui` | The full-screen progress, error and conflict window (egui and gilrs). Falls back to terminal output when there's no display. | none |
+| `doctor` / `setup` / `uninstall` | Installation and repair. | all |
+
+### 4.1 Placeholder format
+A small UTF-8 file with the game's real launch extension, for example `Chrono Trigger (USA).sfc`:
+
+```
+ES-ROMM-SYNC-PLACEHOLDER v1
+rom_id=1234
+sha1=…
+size=4194304
+```
+
+Detection reads the first 64 bytes and checks the magic line, so it's cheap. Multi-disc and multi-file games get a placeholder `.m3u` (with the same header) when the system supports `.m3u`. Otherwise they use the launch file RomM marks as the main one.
+
+**Launch-file selection at sync time.** If RomM's file is an archive and the system's `<extension>` list includes `.zip` or `.7z`, the archive is kept as is. Otherwise the placeholder uses the extension of the extracted launch file, and the archive is unpacked when the game is fetched.
+
+### 4.2 Platform mapping
+A built-in table from RomM platform slug (`fs_slug`) to ES-DE system name (for example `ps` → `psx`, `n64` → `n64`, `gba` → `gba`), with overrides in `config.toml`. Unmapped platforms are skipped and listed in `sync` output and in `status`.
+
+## 5. Data flow
+
+### 5.1 `sync`
+1. If ES-DE is running, exit with "deferred" status. The timer retries later. `--force` is not offered, because writing `gamelist.xml` while ES-DE runs can corrupt it.
+2. Fetch platforms and map them. Fetch ROMs page by page for the platforms in the allow-list.
+3. Compare each ROM with `state`, keyed by RomM ID, with (platform, file name, hash) as a fallback so a changed RomM ID re-links to the same entry:
+   - **New** and no local file with that name: write the placeholder, add a `gamelist.xml` entry, download the cover if missing.
+   - **New** and a real local file with that name already exists: mark it `linked-local` and leave the file and its entry untouched.
+   - **Changed** (name, files or hash): update the placeholder or entry. A downloaded game whose hash changed is marked as having an update available; it isn't re-downloaded automatically.
+   - **Gone from RomM**: remove the placeholder and our entry. Downloaded files are kept and the game is marked `orphaned`.
+4. `gamelist.xml` merge: only touch `<game>` entries whose path is in `state`. Keep every field ES-DE manages itself (`playcount`, `lastplayed`, `favorite`, `hidden`, `kidgame`, `rating` once set). Write to a temporary file, then rename it into place.
+5. Run the `doctor` wrapper check and re-add it if needed.
+
+### 5.2 `launch <rom-path> -- <cmd…>`
+1. If `rom-path` isn't a placeholder: if the file is unknown to `state` (the user's own ROM), `exec` `cmd` immediately, with no window and no noticeable delay. If it's a game we downloaded earlier, skip steps 2 and 3 and go on to step 4.
+2. Open the UI. If free space minus the game's size is below the limit, the `cache` module removes least-recently-played games first.
+3. `fetch`:
+   - Download into `<system>/.esrs/tmp/<id>.part`, resuming with Range requests.
+   - Check the hash, then unpack if needed.
+   - Multi-file contents go into `<system>/.esrs/<id>/`. The real `.m3u` points into that folder.
+   - Rename atomically over the placeholder. Update `state` to `local`.
+4. Saves before play: sync negotiation for this game. Download operations run; conflicts open the conflict screen (see §5.3).
+5. Close the UI, replace the placeholder path in `cmd` with the final launch path (needed only when the path changed), run `cmd`, and wait. Record `last_played`.
+6. Saves after play: sync negotiation, then uploads. If this fails, the upload is queued in `state` and retried on the next `sync` or `launch`. It never blocks the return to ES-DE.
+7. Report the play session (start, end, duration). On failure it's queued the same way.
+8. Exit with the emulator's exit code.
+
+### 5.3 Errors
+| Situation | Behaviour |
+|---|---|
+| RomM unreachable and the game isn't downloaded | The UI shows the error; B returns to ES-DE (non-zero exit). The placeholder is left unchanged. |
+| User cancels the download | The `.part` file is kept for resuming. Return to ES-DE. |
+| Hash mismatch | Delete the `.part` file, retry once, then show the error. |
+| Disk full after clearing old games | The UI shows how much space is needed and how much is free. |
+| Save conflict | The UI shows both versions (device and timestamp) and asks which to keep. The losing version is backed up to `~/.local/share/es-romm-sync/save-backups/`. |
+| Save upload or play-session report fails | Queued and retried later, without showing anything. Shown in `status`. |
+| Wrapper missing (EmuDeck reset) | Placeholders would reach the emulator unchanged. Prevented by the `doctor` check on every sync. |
+| ES-DE running during `sync` | Deferred (see §5.1). |
+
+## 6. Save sync detail
+- **RetroArch:** `setup` turns on RetroArch Cloud Sync (`cloud_sync_enable`, `cloud_sync_driver = "webdav"`, `cloud_sync_url = <romm>/retroarch/`, and credentials) in the EmuDeck RetroArch config. RetroArch then syncs saves itself on content load and close. The wrapper skips its own save steps for RetroArch commands. To check in the VM: the exact config keys, the authentication method the WebDAV endpoint accepts, and how it behaves with EmuDeck's save paths.
+- **Standalone emulators:** a per-emulator table of save-file locations for the given game. v1 covers the emulators EmuDeck installs by default, in priority order: PCSX2, DuckStation, PPSSPP, Dolphin, then others as time allows. Slot `autosave`, `device_id` = this device.
+- Emulators not in the table: no save sync, and `status` says so.
+
+## 7. UI
+egui running full screen through eframe, with gilrs for gamepad input and the keyboard as a fallback.
+- **Progress screen:** cover, title, system, progress bar, speed, time remaining, and stage (downloading, verifying, unpacking, syncing saves). **B** cancels.
+- **Error screen:** a short message and the action to take. **A** retries where that makes sense, **B** goes back.
+- **Conflict screen:** two cards (this device / other device, with time and size). **A** picks the highlighted card.
+- With no display, or when `ESRS_HEADLESS=1` is set, progress is printed as lines on stderr.
+- Not yet verified: that the window is shown on top in SteamOS Game Mode (gamescope). The reasoning is that emulators launched by ES-DE appear fine, and our window is a child process in the same way. This is checked on the Ally with the probe in `dev/spike/` before the UI work begins.
+
+## 8. Installation and distribution
+- Release artifact: `es-romm-sync-<ver>-x86_64-linux.tar.gz` containing the binary and the docs.
+- Install: extract to `~/.local/bin`. Nothing is written to the read-only SteamOS system.
+- `setup`:
+  1. Ask for the RomM URL, then a pairing code (preferred) or username/password.
+  2. Register the device.
+  3. Detect the paths.
+  4. Choose platforms (all mapped platforms by default) and the storage limit.
+  5. Add the wrapper.
+  6. Configure RetroArch Cloud Sync.
+  7. Install the systemd user units `es-romm-sync.service` and `es-romm-sync.timer` (every 6 hours, plus once at login).
+- `uninstall`: remove the wrapper prefix, the systemd units and the RetroArch Cloud Sync config. Optionally remove placeholders and our `gamelist.xml` entries. Downloaded ROMs are never deleted.
+- CI: GitHub Actions running fmt, clippy and tests on every push. On a version tag, it builds with zigbuild and attaches the tarball to the release.
+
+## 9. Testing
+| Level | Coverage |
+|---|---|
+| Unit | Placeholder writing and reading. Platform mapping. `gamelist.xml` merge, using real ES-DE files as test data and checking that ES-DE's own fields survive. Adding the `es_systems.xml` wrapper is safe to repeat and removing it restores the original, tested against the ES-DE built-in file and EmuDeck's file. Selecting the launch file. The order in which old games are removed. Matching sync-negotiation results to the right operations. |
+| Integration | The `romm` client against `wiremock`, using responses recorded from 5.4.1. `sync` and `launch` end-to-end against a temporary ES-DE folder layout. Optional: a real RomM 5.4.1 in Docker (`dev/romm/docker-compose.yml`). |
+| VM | SteamOS in Desktop Mode (`dev/vm/vm.sh`) with EmuDeck and ES-DE, scripted over SSH: setup, sync, a launch through ES-DE, and confirming the file is in place and saves are uploaded. |
+| Device | A manual checklist on the Ally in Game Mode: window shown on top, gamepad works, cancel works, return to ES-DE, saves synced. |
+
+## 10. Verifications still open (do these before the parts that depend on them)
+1. On the Ally: the progress window is shown on top in Game Mode. Use the throwaway probe in `dev/spike/`.
+2. In the VM: ES-DE ignores games inside hidden `.esrs/` folders.
+3. In the VM: what authentication RomM's RetroArch WebDAV endpoint accepts (client token or basic auth), and the RetroArch config keys.
+4. Against 5.4.1: exact request and response schemas (record `openapi.json`).
+5. In the VM: the AppImage's built-in `es_systems.xml` can be read without unpacking the whole AppImage (`--appimage-mount`, or reading the squashfs offset).
+
+## 11. Delivery order (milestones)
+1. **M1: library in ES-DE.** `config`, `romm` (auth, platforms, ROMs), `state`, `placeholder`, `esde` (paths, mapping, gamelist merge, media), and `sync`.
+2. **M2: play.** The wrapper in `custom_systems`, `launch` with terminal-only progress, `fetch` for single files, and `doctor`.
+3. **M3: real games.** Archives, multi-disc and multi-file games, and the `cache` module.
+4. **M4: UI.** The egui progress, error and conflict screens with gamepad support.
+5. **M5: saves and play time.** RetroArch Cloud Sync setup, standalone emulator saves, play sessions.
+6. **M6: release.** `setup` and `uninstall`, systemd units, CI and releases, README and docs.
+
+Each milestone produces a usable, testable state on the author's Ally.
