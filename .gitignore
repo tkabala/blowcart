@@ -1,1 +1,3 @@
 dev/vm/data/
+/target
+.superpowers/
