@@ -1,0 +1,8 @@
+<?xml version="1.0"?>
+<bool name="BackgroundJoystickInput" value="false" />
+<string name="ApplicationUpdaterFrequency" value="never" />
+<string name="MediaDirectory" value="" />
+<string name="ROMDirectory" value="~/Games/roms" />
+<string name="StartupSystem" value="" />
+<string name="Theme" value="epic-noir-revisited-es-de" />
+<int name="ScreenWidth" value="0" />

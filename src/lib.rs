@@ -2,6 +2,7 @@
 
 pub mod cli;
 pub mod config;
+pub mod esde;
 pub mod placeholder;
 
 /// The application name. Every path and user-facing string that needs it uses this.
