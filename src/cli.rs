@@ -1,5 +1,251 @@
-//! Command-line entry point. Filled in by M1 Task 9.
+//! The `blowcart` command line: `login`, `sync`, `status`.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+
+use crate::APP;
+use crate::config::{self, BaseUrl, Config, EsdeOverrides, RommConfig, SyncConfig};
+use crate::esde::{mapping, paths, running};
+use crate::romm::{Platform, Romm};
+use crate::state::{State, Status};
+use crate::sync::{self, Action, RealFs, RemoteGame, SkipReason, Summary};
+
+/// Exit code when ES-DE is running and the sync was put off (EX_TEMPFAIL).
+pub const EXIT_DEFERRED: i32 = 75;
+
+#[derive(Parser)]
+#[command(
+    name = "blowcart",
+    version,
+    about = "Your whole RomM library in ES-DE: games download when you launch them."
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Pair with a RomM server using a pairing code from its web UI.
+    Login {
+        /// The RomM address, e.g. http://192.168.1.10:8080
+        #[arg(long)]
+        url: String,
+        /// The pairing code shown by RomM.
+        #[arg(long)]
+        code: String,
+    },
+    /// Put every game from RomM into ES-DE as a placeholder.
+    Sync {
+        /// Show what would change without writing anything.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Show the games we manage, by status, and the platforms we can't map.
+    Status,
+}
 
 pub fn run() -> i32 {
-    0
+    let cli = Cli::parse();
+    let result = match cli.command {
+        Command::Login { url, code } => login(&url, &code).map(|()| 0),
+        Command::Sync { dry_run } => sync_cmd(dry_run),
+        Command::Status => status().map(|()| 0),
+    };
+    match result {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            1
+        }
+    }
+}
+
+fn config_path() -> PathBuf {
+    config::config_dir().join("config.toml")
+}
+
+fn state_path() -> PathBuf {
+    config::data_dir().join("state.db")
+}
+
+fn home() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/"))
+}
+
+fn login(url: &str, code: &str) -> Result<()> {
+    let base = BaseUrl::parse(url).context("--url")?;
+    let token = Romm::new(base.clone(), None)?.exchange_pair_code(code)?;
+    let path = config_path();
+    let cfg = match config::load(&path) {
+        Ok(mut cfg) => {
+            cfg.romm.url = base;
+            cfg
+        }
+        Err(_) => Config {
+            romm: RommConfig { url: base },
+            esde: EsdeOverrides::default(),
+            sync: SyncConfig::default(),
+            platform_map: BTreeMap::new(),
+        },
+    };
+    config::write_token(&config::config_dir(), &token)?;
+    config::save(&path, &cfg)?;
+    println!(
+        "paired with {}; config saved to {}",
+        cfg.romm.url,
+        path.display()
+    );
+    Ok(())
+}
+
+/// The saved config and a RomM client with the saved token.
+fn connect() -> Result<(Config, Romm)> {
+    let path = config_path();
+    if !path.exists() {
+        bail!("no config at {}: run '{APP} login' first", path.display());
+    }
+    let cfg = config::load(&path)?;
+    let token = config::read_token(&config::config_dir())
+        .with_context(|| format!("no token: run '{APP} login' first"))?;
+    let romm = Romm::new(cfg.romm.url.clone(), Some(token))?;
+    Ok((cfg, romm))
+}
+
+/// Platforms split into (mapped to an ES-DE system, unmapped), keeping only
+/// those in the allow-list when there is one.
+fn map_platforms(
+    cfg: &Config,
+    platforms: Vec<Platform>,
+) -> (Vec<(Platform, String)>, Vec<Platform>) {
+    let mut mapped = Vec::new();
+    let mut unmapped = Vec::new();
+    for p in platforms {
+        if !cfg.sync.platforms.is_empty() && !cfg.sync.platforms.contains(&p.fs_slug) {
+            continue;
+        }
+        match mapping::esde_system(&p.fs_slug, &cfg.platform_map) {
+            Some(system) => mapped.push((p, system)),
+            None => unmapped.push(p),
+        }
+    }
+    (mapped, unmapped)
+}
+
+fn sync_cmd(dry_run: bool) -> Result<i32> {
+    let (cfg, romm) = connect()?;
+    if !dry_run && running::esde_running() {
+        println!("deferred: ES-DE is running");
+        return Ok(EXIT_DEFERRED);
+    }
+    let paths = paths::discover(&home(), &cfg.esde)?;
+    let (mapped, unmapped) = map_platforms(&cfg, romm.platforms()?);
+
+    let mut remote = Vec::new();
+    for (platform, system) in &mapped {
+        for rom in romm.roms(platform.id)? {
+            remote.push(RemoteGame {
+                rom,
+                system: system.clone(),
+            });
+        }
+    }
+
+    let summary = if dry_run {
+        let rows = if state_path().exists() {
+            State::open(&state_path())?.all()?
+        } else {
+            Vec::new()
+        };
+        let actions = sync::plan(&remote, &rows, &RealFs { paths: &paths });
+        println!("dry run, nothing written");
+        count(&actions)
+    } else {
+        let mut state = State::open(&state_path())?;
+        let rows = state.all()?;
+        let actions = sync::plan(&remote, &rows, &RealFs { paths: &paths });
+        sync::apply(&actions, &paths, &mut state, &romm)?
+    };
+
+    print_summary(&summary);
+    for p in &unmapped {
+        println!(
+            "unmapped platform: {} ({}), {} games",
+            p.name, p.fs_slug, p.rom_count
+        );
+    }
+    for w in &summary.warnings {
+        eprintln!("warning: {w}");
+    }
+    Ok(0)
+}
+
+/// What `apply` would report for `actions`.
+fn count(actions: &[Action]) -> Summary {
+    let mut s = Summary::default();
+    for a in actions {
+        match a {
+            Action::CreatePlaceholder { .. } => s.created += 1,
+            Action::LinkLocal { .. } => s.linked += 1,
+            Action::UpdateMeta { .. } | Action::Relink { .. } => s.updated += 1,
+            Action::RemoveManaged { .. } => s.removed += 1,
+            Action::MarkOrphaned { .. } => s.orphaned += 1,
+            Action::Skip { reason, .. } => *s.skipped.entry(*reason).or_default() += 1,
+        }
+    }
+    s
+}
+
+fn print_summary(s: &Summary) {
+    println!(
+        "created: {}, linked: {}, updated: {}, removed: {}, orphaned: {}",
+        s.created, s.linked, s.updated, s.removed, s.orphaned
+    );
+    for (reason, n) in &s.skipped {
+        let why = match reason {
+            SkipReason::MultiFile => "multi-file, M3",
+            SkipReason::NameCollision => "name collision",
+            SkipReason::Unmapped => "unmapped",
+        };
+        println!("skipped ({why}): {n}");
+    }
+}
+
+fn status() -> Result<()> {
+    let mut counts: BTreeMap<Status, usize> = BTreeMap::new();
+    if state_path().exists() {
+        for row in State::open(&state_path())?.all()? {
+            *counts.entry(row.status).or_default() += 1;
+        }
+    }
+    for status in [
+        Status::Remote,
+        Status::Downloading,
+        Status::Local,
+        Status::LinkedLocal,
+        Status::Orphaned,
+    ] {
+        println!(
+            "{}: {}",
+            status.as_str(),
+            counts.get(&status).copied().unwrap_or(0)
+        );
+    }
+    match connect().and_then(|(cfg, romm)| Ok(map_platforms(&cfg, romm.platforms()?).1)) {
+        Ok(unmapped) => {
+            for p in unmapped {
+                println!(
+                    "unmapped platform: {} ({}), {} games",
+                    p.name, p.fs_slug, p.rom_count
+                );
+            }
+        }
+        Err(e) => eprintln!("warning: can't list platforms: {e:#}"),
+    }
+    Ok(())
 }

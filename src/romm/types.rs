@@ -8,6 +8,8 @@ pub struct Platform {
     pub id: u64,
     pub fs_slug: String,
     pub name: String,
+    #[serde(default)]
+    pub rom_count: u64,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
