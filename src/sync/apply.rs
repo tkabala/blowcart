@@ -1,0 +1,319 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::Path;
+
+use anyhow::{Context, Result};
+
+use super::plan::{Action, FileKind, Fs, RemoteGame, SkipReason};
+use crate::esde::gamelist::{self, GameMeta};
+use crate::esde::paths::EsdePaths;
+use crate::placeholder::{self, Placeholder};
+use crate::romm::{Rom, Romm};
+use crate::state::{GameRow, State, Status};
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Summary {
+    pub created: usize,
+    pub linked: usize,
+    pub updated: usize,
+    pub removed: usize,
+    pub orphaned: usize,
+    pub skipped: BTreeMap<SkipReason, usize>,
+    /// Problems that didn't stop the sync (a cover download, a gamelist that
+    /// doesn't parse).
+    pub warnings: Vec<String>,
+}
+
+/// The real filesystem, under `paths.roms_dir`.
+pub struct RealFs<'a> {
+    pub paths: &'a EsdePaths,
+}
+
+impl Fs for RealFs<'_> {
+    fn kind(&self, system: &str, rel: &str) -> FileKind {
+        match placeholder::read(&self.paths.system_dir(system).join(rel)) {
+            Ok(Some(p)) => FileKind::Placeholder(p.rom_id),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => FileKind::Missing,
+            // A real file, or something we can't read: never overwrite it.
+            Ok(None) | Err(_) => FileKind::Real,
+        }
+    }
+}
+
+/// Carries out `actions`, one ES-DE system at a time: placeholder files, then
+/// the state rows (one transaction), then `gamelist.xml`, then covers. A system
+/// whose `gamelist.xml` doesn't parse is skipped with a warning and left as is.
+pub fn apply(
+    actions: &[Action],
+    paths: &EsdePaths,
+    state: &mut State,
+    romm: &Romm,
+) -> Result<Summary> {
+    let mut summary = Summary::default();
+    let mut by_system: BTreeMap<&str, Vec<&Action>> = BTreeMap::new();
+    for action in actions {
+        let system = match action {
+            Action::Skip { reason, .. } => {
+                *summary.skipped.entry(*reason).or_default() += 1;
+                continue;
+            }
+            Action::CreatePlaceholder { game }
+            | Action::LinkLocal { game }
+            | Action::UpdateMeta { game, .. }
+            | Action::Relink { game, .. } => game.system.as_str(),
+            Action::RemoveManaged { row } | Action::MarkOrphaned { row } => row.system.as_str(),
+        };
+        by_system.entry(system).or_default().push(action);
+    }
+    for (system, actions) in by_system {
+        apply_system(system, &actions, paths, state, romm, &mut summary)
+            .with_context(|| format!("syncing {system}"))?;
+    }
+    Ok(summary)
+}
+
+fn apply_system(
+    system: &str,
+    actions: &[&Action],
+    paths: &EsdePaths,
+    state: &mut State,
+    romm: &Romm,
+    summary: &mut Summary,
+) -> Result<()> {
+    // Check the gamelist parses before touching anything for this system.
+    let gl_path = paths.gamelist(system);
+    let existing = match fs::read_to_string(&gl_path) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).with_context(|| format!("reading {}", gl_path.display())),
+    };
+    if let Err(e) = gamelist::merge(existing.as_deref(), &[], &[]) {
+        summary.warnings.push(format!(
+            "{system}: skipped, {} does not parse ({e:#}); fix or remove it",
+            gl_path.display()
+        ));
+        return Ok(());
+    }
+
+    let dir = paths.system_dir(system);
+    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+
+    let mut rows: Vec<GameRow> = Vec::new();
+    let mut gone: Vec<u64> = Vec::new();
+    let mut upserts: Vec<(String, GameMeta)> = Vec::new();
+    let mut removals: Vec<String> = Vec::new();
+    let mut covers: Vec<(String, &Rom)> = Vec::new();
+
+    // Removals first, so a path freed in this run can be reused by a create.
+    for action in actions {
+        if let Action::RemoveManaged { row } = action {
+            if row.status != Status::LinkedLocal {
+                remove_placeholder(&dir.join(&row.rel_path))?;
+                removals.push(row.rel_path.clone());
+            }
+            gone.push(row.rom_id);
+            summary.removed += 1;
+        }
+    }
+
+    for action in actions {
+        match action {
+            Action::RemoveManaged { .. } | Action::Skip { .. } => {}
+            Action::CreatePlaceholder { game } => {
+                let rel = &game.rom.fs_name;
+                if write_placeholder(&dir.join(rel), &game.rom)? {
+                    rows.push(new_row(game, Status::Remote));
+                    upserts.push((rel.clone(), meta(&game.rom)));
+                    covers.push((rel.clone(), &game.rom));
+                    summary.created += 1;
+                } else {
+                    rows.push(new_row(game, Status::LinkedLocal));
+                    summary.linked += 1;
+                }
+            }
+            Action::LinkLocal { game } => {
+                rows.push(new_row(game, Status::LinkedLocal));
+                summary.linked += 1;
+            }
+            Action::UpdateMeta { game, row } | Action::Relink { game, row, .. } => {
+                if let Action::Relink { old_id, .. } = action {
+                    gone.push(*old_id);
+                }
+                let mut updated = GameRow {
+                    rom_id: game.rom.id,
+                    sha1: game.rom.sha1_hash.clone(),
+                    size: game.rom.fs_size_bytes,
+                    ..row.clone()
+                };
+                if row.status == Status::Remote {
+                    let target = &game.rom.fs_name;
+                    if write_placeholder(&dir.join(target), &game.rom)? {
+                        if *target != row.rel_path {
+                            // Renamed in RomM: move the placeholder and entry.
+                            remove_placeholder(&dir.join(&row.rel_path))?;
+                            removals.push(row.rel_path.clone());
+                        }
+                        updated.rel_path = target.clone();
+                    } else {
+                        // The user put a real file there: it's theirs now.
+                        updated.status = Status::LinkedLocal;
+                        updated.rel_path = target.clone();
+                    }
+                }
+                if matches!(updated.status, Status::Remote | Status::Local) {
+                    upserts.push((updated.rel_path.clone(), meta(&game.rom)));
+                    covers.push((updated.rel_path.clone(), &game.rom));
+                }
+                rows.push(updated);
+                summary.updated += 1;
+            }
+            Action::MarkOrphaned { row } => {
+                rows.push(GameRow {
+                    status: Status::Orphaned,
+                    ..row.clone()
+                });
+                summary.orphaned += 1;
+            }
+        }
+    }
+
+    for id in &gone {
+        state.remove(*id)?;
+    }
+    state.upsert_all(&rows)?;
+
+    if !upserts.is_empty() || !removals.is_empty() {
+        let xml = gamelist::merge(existing.as_deref(), &upserts, &removals)?;
+        if existing.as_deref() != Some(xml.as_str()) {
+            gamelist::write_atomic(&gl_path, &xml)?;
+        }
+    }
+
+    for (rel, rom) in covers {
+        if let Err(e) = fetch_cover(paths, system, &rel, rom, romm) {
+            summary
+                .warnings
+                .push(format!("{system}/{rel}: cover not downloaded: {e:#}"));
+        }
+    }
+    Ok(())
+}
+
+/// Writes a placeholder for `rom`. `Ok(false)` means a real file is there.
+fn write_placeholder(path: &Path, rom: &Rom) -> Result<bool> {
+    let p = Placeholder {
+        rom_id: rom.id,
+        sha1: rom.sha1_hash.clone(),
+        size: rom.fs_size_bytes,
+    };
+    match placeholder::write(path, &p) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("writing {}", path.display())),
+    }
+}
+
+/// Deletes `path` only if it is one of our placeholders.
+fn remove_placeholder(path: &Path) -> Result<()> {
+    if placeholder::is_placeholder(path) {
+        fs::remove_file(path).with_context(|| format!("removing {}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn new_row(game: &RemoteGame, status: Status) -> GameRow {
+    GameRow {
+        rom_id: game.rom.id,
+        system: game.system.clone(),
+        rel_path: game.rom.fs_name.clone(),
+        sha1: game.rom.sha1_hash.clone(),
+        size: game.rom.fs_size_bytes,
+        status,
+        pinned: false,
+        last_played: None,
+    }
+}
+
+fn fetch_cover(paths: &EsdePaths, system: &str, rel: &str, rom: &Rom, romm: &Romm) -> Result<()> {
+    let Some(url_path) = rom.path_cover_large.as_deref() else {
+        return Ok(());
+    };
+    let file = url_path.split('?').next().unwrap_or(url_path);
+    let ext = match file.rsplit_once('.') {
+        Some((_, ext)) if !ext.is_empty() && ext.len() <= 4 && !ext.contains('/') => ext,
+        _ => "png",
+    };
+    let dest = paths.cover(system, stem(rel), ext);
+    if dest.exists() {
+        return Ok(());
+    }
+    let bytes = romm.cover_bytes(url_path)?;
+    let dir = dest.parent().context("cover path has no parent")?;
+    fs::create_dir_all(dir)?;
+    let mut tmp = tempfile::Builder::new().prefix(".cover").tempfile_in(dir)?;
+    io::Write::write_all(&mut tmp, &bytes)?;
+    tmp.persist(&dest)?;
+    Ok(())
+}
+
+/// The file name without its extension, as ES-DE names media files.
+fn stem(rel: &str) -> &str {
+    match rel.rsplit_once('.') {
+        Some((stem, _)) if !stem.is_empty() => stem,
+        _ => rel,
+    }
+}
+
+fn meta(rom: &Rom) -> GameMeta {
+    let md = rom.metadatum.clone().unwrap_or_default();
+    let join = |v: &[String]| (!v.is_empty()).then(|| v.join(", "));
+    GameMeta {
+        name: rom
+            .name
+            .clone()
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| stem(&rom.fs_name).to_string()),
+        desc: rom.summary.clone().filter(|s| !s.trim().is_empty()),
+        release_date: md.first_release_date.map(esde_date),
+        developer: join(&md.developers),
+        publisher: join(&md.publishers),
+        genre: join(&md.genres),
+        players: md.player_count.filter(|p| !p.trim().is_empty()),
+    }
+}
+
+/// Milliseconds since the epoch → ES-DE's `YYYYMMDDT000000`.
+fn esde_date(ms: i64) -> String {
+    // Howard Hinnant's civil_from_days.
+    let z = ms.div_euclid(86_400_000) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}{m:02}{d:02}T000000")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dates() {
+        assert_eq!(esde_date(0), "19700101T000000");
+        assert_eq!(esde_date(795_225_600_000), "19950315T000000");
+        assert_eq!(esde_date(951_782_400_000), "20000229T000000");
+        assert_eq!(esde_date(-86_400_000), "19691231T000000");
+    }
+
+    #[test]
+    fn stems() {
+        assert_eq!(stem("Chrono Trigger (USA).sfc"), "Chrono Trigger (USA)");
+        assert_eq!(stem("noext"), "noext");
+        assert_eq!(stem(".hidden"), ".hidden");
+    }
+}
