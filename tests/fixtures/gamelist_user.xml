@@ -1,0 +1,30 @@
+<?xml version="1.0"?>
+<alternativeEmulator>
+	<label>Snes9x - Current</label>
+</alternativeEmulator>
+<gameList>
+	<game>
+		<path>./Super Metroid (Japan, USA) (En,Ja).sfc</path>
+		<name>Super Metroid</name>
+		<desc>Samus Aran &amp; the last Metroid.</desc>
+		<rating>0.9</rating>
+		<releasedate>19940319T000000</releasedate>
+		<developer>Nintendo R&amp;D1</developer>
+		<publisher>Nintendo</publisher>
+		<genre>Action-Adventure</genre>
+		<players>1</players>
+		<favorite>true</favorite>
+		<playcount>12</playcount>
+		<lastplayed>20261101T201500</lastplayed>
+	</game>
+	<game>
+		<path>./Pokémon Puzzle League.sfc</path>
+		<name>Pokémon Puzzle League</name>
+		<customtag>x</customtag>
+		<hidden>true</hidden>
+	</game>
+	<folder>
+		<path>./Hacks</path>
+		<name>Hacks</name>
+	</folder>
+</gameList>
