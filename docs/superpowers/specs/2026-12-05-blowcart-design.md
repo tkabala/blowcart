@@ -1,8 +1,8 @@
-# es-romm-sync: design
+# blowcart: design
 
 - Date: 2026-12-05
 - Status: draft, awaiting review
-- Name: `es-romm-sync` is a working name and will be replaced. It is kept in one constant and the Cargo package name.
+- Name: `blowcart` (chosen 2026-12-06; working name was `es-romm-sync`). It is kept in one constant and the Cargo package name. Tagline: "Your whole RomM library in ES-DE: games download when you launch them."
 
 ## 1. Goal
 
@@ -37,7 +37,7 @@ Out of scope for v1 (possible later): Decky plugin UI, AUR, Flathub, Windows/And
 Each system's launch command in `~/ES-DE/custom_systems/es_systems.xml` gets a prefix:
 
 ```
-<command label="Gambatte">/home/deck/.local/bin/es-romm-sync launch %ROM% -- %EMULATOR_RETROARCH% -L %CORE_RETROARCH%/gambatte_libretro.so %ROM%</command>
+<command label="Gambatte">/home/deck/.local/bin/blowcart launch %ROM% -- %EMULATOR_RETROARCH% -L %CORE_RETROARCH%/gambatte_libretro.so %ROM%</command>
 ```
 
 Evidence from the spike (ES-DE source, `es-app/src/FileData.cpp`):
@@ -76,14 +76,14 @@ Rust, a single binary. egui (eframe) plus gilrs for the window. SQLite (rusqlite
 
 ## 4. Architecture
 
-A single binary, `es-romm-sync`, with the subcommands `setup`, `sync`, `launch`, `doctor`, `cache`, `uninstall` and `status`. Modules:
+A single binary, `blowcart`, with the subcommands `setup`, `sync`, `launch`, `doctor`, `cache`, `uninstall` and `status`. Modules:
 
 | Module | Job | Depends on |
 |---|---|---|
-| `config` | Loads and validates `~/.config/es-romm-sync/config.toml`: RomM URL, token reference, storage limit, platform allow-list, platform-mapping overrides. | none |
+| `config` | Loads and validates `~/.config/blowcart/config.toml`: RomM URL, token reference, storage limit, platform allow-list, platform-mapping overrides. | none |
 | `romm` | Typed RomM API client: auth/pairing, devices, platforms, ROMs (paged), file list, downloads with HTTP Range resume, saves, sync negotiation, play sessions. Has no ES-DE knowledge. | `config` |
 | `esde` | Path discovery (EmuDeck layout first, then the ES-DE default `~/ES-DE` and `~/ROMs`). Platform slug → ES-DE system mapping table. Reads the built-in `es_systems.xml`. Adds and removes the wrapper. Merges `gamelist.xml`. Places media in `downloaded_media/<system>/covers/`. Detects whether ES-DE is running. | none |
-| `state` | The SQLite database at `~/.local/share/es-romm-sync/state.db`. Per game: RomM ID, platform, file names, hashes, placeholder path, status (`remote` / `downloading` / `local` / `linked-local`), size, last played, pinned, pending uploads. The single source of truth for the link between a file and a RomM entry. | none |
+| `state` | The SQLite database at `~/.local/share/blowcart/state.db`. Per game: RomM ID, platform, file names, hashes, placeholder path, status (`remote` / `downloading` / `local` / `linked-local`), size, last played, pinned, pending uploads. The single source of truth for the link between a file and a RomM entry. | none |
 | `placeholder` | Writes, reads and detects placeholder files. | none |
 | `sync` | Compares RomM and `state`, then creates, updates or removes placeholders, gamelist entries and media. Only changes are applied. Re-adds the wrapper. | `romm`, `esde`, `state`, `placeholder` |
 | `fetch` | Downloads a game into place: resume, hash check, unpacking, `.m3u` creation, atomic rename. | `romm`, `state`, `cache` |
@@ -144,7 +144,7 @@ A built-in table from RomM platform slug (`fs_slug`) to ES-DE system name (for e
 | User cancels the download | The `.part` file is kept for resuming. Return to ES-DE. |
 | Hash mismatch | Delete the `.part` file, retry once, then show the error. |
 | Disk full after clearing old games | The UI shows how much space is needed and how much is free. |
-| Save conflict | The UI shows both versions (device and timestamp) and asks which to keep. The losing version is backed up to `~/.local/share/es-romm-sync/save-backups/`. |
+| Save conflict | The UI shows both versions (device and timestamp) and asks which to keep. The losing version is backed up to `~/.local/share/blowcart/save-backups/`. |
 | Save upload or play-session report fails | Queued and retried later, without showing anything. Shown in `status`. |
 | Wrapper missing (EmuDeck reset) | Placeholders would reach the emulator unchanged. Prevented by the `doctor` check on every sync. |
 | ES-DE running during `sync` | Deferred (see §5.1). |
@@ -163,7 +163,7 @@ egui running full screen through eframe, with gilrs for gamepad input and the ke
 - Not yet verified: that the window is shown on top in SteamOS Game Mode (gamescope). The reasoning is that emulators launched by ES-DE appear fine, and our window is a child process in the same way. This is checked on the Ally with the probe in `dev/spike/` before the UI work begins.
 
 ## 8. Installation and distribution
-- Release artifact: `es-romm-sync-<ver>-x86_64-linux.tar.gz` containing the binary and the docs.
+- Release artifact: `blowcart-<ver>-x86_64-linux.tar.gz` containing the binary and the docs.
 - Install: extract to `~/.local/bin`. Nothing is written to the read-only SteamOS system.
 - `setup`:
   1. Ask for the RomM URL, then a pairing code (preferred) or username/password.
@@ -172,7 +172,7 @@ egui running full screen through eframe, with gilrs for gamepad input and the ke
   4. Choose platforms (all mapped platforms by default) and the storage limit.
   5. Add the wrapper.
   6. Configure RetroArch Cloud Sync.
-  7. Install the systemd user units `es-romm-sync.service` and `es-romm-sync.timer` (every 6 hours, plus once at login).
+  7. Install the systemd user units `blowcart.service` and `blowcart.timer` (every 6 hours, plus once at login).
 - `uninstall`: remove the wrapper prefix, the systemd units and the RetroArch Cloud Sync config. Optionally remove placeholders and our `gamelist.xml` entries. Downloaded ROMs are never deleted.
 - CI: GitHub Actions running fmt, clippy and tests on every push. On a version tag, it builds with zigbuild and attaches the tarball to the release.
 
