@@ -3,3 +3,4 @@
 pub mod gamelist;
 pub mod mapping;
 pub mod paths;
+pub mod running;
