@@ -9,7 +9,7 @@ use clap::{Parser, Subcommand};
 
 use crate::APP;
 use crate::config::{self, BaseUrl, Config, EsdeOverrides, RommConfig, SyncConfig};
-use crate::esde::{mapping, paths, running};
+use crate::esde::{mapping, paths, running, systems};
 use crate::romm::{Platform, Romm};
 use crate::state::{State, Status};
 use crate::sync::{self, Action, RealFs, RemoteGame, SkipReason, Summary};
@@ -50,6 +50,8 @@ enum Command {
     },
     /// Show the games we manage, by status, and the platforms we can't map.
     Status,
+    /// Check the setup and repair what can be repaired.
+    Doctor,
     /// Run a game: download it first if it is still a placeholder.
     Launch {
         /// The ROM file ES-DE is starting.
@@ -75,6 +77,7 @@ pub fn run() -> i32 {
             allow_mass_removal,
         } => sync_cmd(dry_run, allow_mass_removal),
         Command::Status => status().map(|()| 0),
+        Command::Doctor => doctor_cmd(),
         Command::Launch { rom, cmd } => Ok(crate::launch::run(&rom, &cmd)),
         Command::Fetch { roms } => Ok(crate::launch::fetch_many(&roms)),
     };
@@ -210,6 +213,7 @@ fn sync_cmd(dry_run: bool, allow_mass_removal: bool) -> Result<i32> {
     };
 
     print_summary(&summary);
+    let wrapper_ok = install_wrapper(&cfg, &paths, dry_run);
     for p in &unmapped {
         println!(
             "unmapped platform: {} ({}), {} games",
@@ -226,7 +230,75 @@ fn sync_cmd(dry_run: bool, allow_mass_removal: bool) -> Result<i32> {
         );
         return Ok(1);
     }
-    Ok(0)
+    Ok(if wrapper_ok { 0 } else { 1 })
+}
+
+/// Puts the launch wrapper on every system we have games for (or, in a dry
+/// run, says what would change). Never fails the sync: a problem is printed
+/// as a warning and reported as `false`.
+fn install_wrapper(cfg: &Config, paths: &paths::EsdePaths, dry_run: bool) -> bool {
+    let rows = match state_path().exists() {
+        true => State::open(&state_path()).and_then(|s| s.all()),
+        false => Ok(Vec::new()),
+    };
+    let mut names: Vec<String> = match rows {
+        Ok(rows) => rows.into_iter().map(|r| r.system).collect(),
+        Err(e) => {
+            eprintln!("warning: launch wrapper not installed: {e:#}; games will not download");
+            return false;
+        }
+    };
+    names.sort();
+    names.dedup();
+    if names.is_empty() {
+        return true;
+    }
+    let result = std::env::current_exe()
+        .map_err(anyhow::Error::from)
+        .and_then(|exe| {
+            if dry_run {
+                systems::preview(paths, &home(), &cfg.esde, &names, &exe)
+            } else {
+                systems::ensure(paths, &home(), &cfg.esde, &names, &exe)
+            }
+        });
+    match result {
+        Err(e) => {
+            eprintln!("warning: launch wrapper not installed: {e:#}; games will not download");
+            false
+        }
+        Ok(w) => {
+            let verb = if dry_run {
+                "would be added to"
+            } else {
+                "added to"
+            };
+            for system in &w.changed {
+                println!("launch wrapper: {verb} {system}");
+            }
+            if w.missing.is_empty() {
+                return true;
+            }
+            let why = w.builtin_error.unwrap_or_else(|| {
+                format!("no ES-DE system definition for {}", w.missing.join(", "))
+            });
+            eprintln!(
+                "warning: launch wrapper not installed for {}: {why}; games will not download",
+                w.missing.join(", ")
+            );
+            false
+        }
+    }
+}
+
+fn doctor_cmd() -> Result<i32> {
+    let exe = std::env::current_exe().context("finding the blowcart executable")?;
+    let mut failed = false;
+    for c in crate::doctor::run(&exe) {
+        println!("{}: {}", c.level.as_str(), c.text);
+        failed |= c.level == crate::doctor::Level::Fail;
+    }
+    Ok(i32::from(failed))
 }
 
 /// What `apply` would report for `actions`.

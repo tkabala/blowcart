@@ -30,6 +30,8 @@ pub struct Wrapped {
     pub changed: Vec<String>,
     /// Requested systems found neither in the custom file nor in ES-DE's.
     pub missing: Vec<String>,
+    /// Why ES-DE's own file couldn't be read, when a system was missing and it was needed.
+    pub builtin_error: Option<String>,
 }
 
 /// The text put in front of each command for the executable `exe`.
@@ -234,6 +236,7 @@ pub fn wrap(
         xml: apply(doc, edits),
         changed,
         missing,
+        builtin_error: None,
     })
 }
 
@@ -342,14 +345,15 @@ fn find_file(dir: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Reads, wraps, backs up once and writes the custom systems file.
-pub fn ensure(
+/// Reads and wraps the custom systems file without writing anything. Returns
+/// the file's path, its current text and the result.
+fn compute(
     paths: &EsdePaths,
     home: &Path,
     ov: &EsdeOverrides,
     systems: &[String],
     exe: &Path,
-) -> Result<Wrapped> {
+) -> Result<(PathBuf, Option<String>, Wrapped)> {
     let prefix = prefix_for(exe)?;
     let file = paths.esde_dir.join("custom_systems/es_systems.xml");
     let custom = match std::fs::read_to_string(&file) {
@@ -359,11 +363,35 @@ pub fn ensure(
     };
     // Read ES-DE's own file only if a system has to be copied from it.
     let mut w = wrap(custom.as_deref(), None, systems, &prefix)?;
-    if !w.missing.is_empty()
-        && let Ok(builtin) = builtin_xml(home, ov)
-    {
-        w = wrap(custom.as_deref(), Some(&builtin), systems, &prefix)?;
+    if !w.missing.is_empty() {
+        match builtin_xml(home, ov) {
+            Ok(builtin) => w = wrap(custom.as_deref(), Some(&builtin), systems, &prefix)?,
+            Err(e) => w.builtin_error = Some(format!("{e:#}")),
+        }
     }
+    Ok((file, custom, w))
+}
+
+/// What `ensure` would do, without writing.
+pub fn preview(
+    paths: &EsdePaths,
+    home: &Path,
+    ov: &EsdeOverrides,
+    systems: &[String],
+    exe: &Path,
+) -> Result<Wrapped> {
+    compute(paths, home, ov, systems, exe).map(|(_, _, w)| w)
+}
+
+/// Reads, wraps, backs up once and writes the custom systems file.
+pub fn ensure(
+    paths: &EsdePaths,
+    home: &Path,
+    ov: &EsdeOverrides,
+    systems: &[String],
+    exe: &Path,
+) -> Result<Wrapped> {
+    let (file, custom, w) = compute(paths, home, ov, systems, exe)?;
     if custom.as_deref() != Some(w.xml.as_str()) {
         if let Some(orig) = &custom {
             let bak = file.with_file_name(format!("es_systems.xml.{APP}.bak"));

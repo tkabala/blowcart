@@ -173,7 +173,7 @@ fn dry_run_writes_nothing() {
 
 #[test]
 fn sync_creates_then_settles() {
-    let e = env(Some(""));
+    let e = env_esde("");
     let o = cmd(&e).arg("sync").output().unwrap();
     assert!(o.status.success(), "{}", stderr(&o));
     let out = stdout(&o);
@@ -207,7 +207,7 @@ fn sync_creates_then_settles() {
 
 #[test]
 fn allow_list_filters_platforms() {
-    let e = env(Some("[sync]\nplatforms = [\"snes\"]\n"));
+    let e = env_esde("[sync]\nplatforms = [\"snes\"]\n");
     let o = cmd(&e).arg("sync").output().unwrap();
     assert!(o.status.success(), "{}", stderr(&o));
     assert!(stdout(&o).contains("created: 2"), "{}", stdout(&o));
@@ -248,4 +248,161 @@ fn dry_run_prints_skip_warnings() {
     let err = stderr(&o);
     assert!(err.contains("warning:"), "{err}");
     assert!(err.contains("name collision"), "{err}");
+}
+
+/// A fake ES-DE AppImage whose built-in systems file is the real fixture.
+fn fake_esde(e: &Env) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let app = e.home.path().join("ES-DE.AppImage");
+    let fixture = format!(
+        "{}/tests/fixtures/esde/es_systems_builtin_linux.xml",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    fs::write(
+        &app,
+        format!(
+            "#!/bin/sh\n[ \"$1\" = --appimage-extract ] || exit 1\nmkdir -p \"AppDir/$(dirname \"$2\")\"\ncp '{fixture}' \"AppDir/$2\"\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&app, fs::Permissions::from_mode(0o755)).unwrap();
+    format!("[esde]\nappimage = \"{}\"\n", app.display())
+}
+
+/// `env` with a config that points at the fake ES-DE, plus `extra` config.
+fn env_esde(extra: &str) -> Env {
+    let e = env(None);
+    let esde = fake_esde(&e);
+    let dir = e.home.path().join("cfg/blowcart");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("config.toml"),
+        format!("[romm]\nurl = \"{}\"\n{esde}{extra}", e.server.url()),
+    )
+    .unwrap();
+    fs::write(dir.join("token"), "t0k\n").unwrap();
+    e
+}
+
+fn custom_file(e: &Env) -> std::path::PathBuf {
+    e.home.path().join("ES-DE/custom_systems/es_systems.xml")
+}
+
+fn synced() -> Env {
+    let e = env_esde("");
+    let o = cmd(&e).arg("sync").output().unwrap();
+    assert!(o.status.success(), "{}", stderr(&o));
+    e
+}
+
+#[test]
+fn sync_installs_wrapper() {
+    let e = synced();
+    let xml = fs::read_to_string(custom_file(&e)).unwrap();
+    for s in ["snes", "psx"] {
+        assert!(xml.contains(&format!("<name>{s}</name>")), "{xml}");
+    }
+    assert_eq!(xml.matches("<system>").count(), 2, "{xml}");
+    assert!(xml.contains(" launch %ROM% -- "), "{xml}");
+    let o = cmd(&e).arg("sync").output().unwrap();
+    assert!(o.status.success());
+    assert!(!stdout(&o).contains("launch wrapper"), "{}", stdout(&o));
+}
+
+#[test]
+fn sync_reports_wrapper_added() {
+    let e = env_esde("");
+    let o = cmd(&e).arg("sync").output().unwrap();
+    assert!(
+        stdout(&o).contains("launch wrapper: added to snes"),
+        "{}",
+        stdout(&o)
+    );
+}
+
+#[test]
+fn sync_without_esde_warns_and_exits_1() {
+    let e = env(Some(""));
+    let o = cmd(&e).arg("sync").output().unwrap();
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains("launch wrapper not installed"),
+        "{}",
+        stderr(&o)
+    );
+    assert!(stderr(&o).contains("can't find ES-DE"), "{}", stderr(&o));
+    assert!(
+        e.home
+            .path()
+            .join("Emulation/roms/psx/Crash (USA).chd")
+            .exists()
+    );
+}
+
+#[test]
+fn doctor_repairs_wrapper() {
+    let e = synced();
+    fs::write(
+        custom_file(&e),
+        include_str!("fixtures/esde/es_systems_emudeck.xml"),
+    )
+    .unwrap();
+    let o = cmd(&e).arg("doctor").output().unwrap();
+    assert!(o.status.success(), "{}{}", stdout(&o), stderr(&o));
+    assert!(
+        stdout(&o).contains("fixed: launch wrapper re-added to snes"),
+        "{}",
+        stdout(&o)
+    );
+    let o = cmd(&e).arg("doctor").output().unwrap();
+    assert!(!stdout(&o).contains("fixed:"), "{}", stdout(&o));
+}
+
+fn state_of(e: &Env) -> blowcart::state::State {
+    blowcart::state::State::open(&e.home.path().join("data/blowcart/state.db")).unwrap()
+}
+
+#[test]
+fn doctor_resets_stale_downloading() {
+    let e = synced();
+    let mut st = state_of(&e);
+    let row = st
+        .all()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.system == "psx")
+        .unwrap();
+    st.set_status(row.rom_id, blowcart::state::Status::Downloading)
+        .unwrap();
+    let o = cmd(&e).arg("doctor").output().unwrap();
+    assert!(stdout(&o).contains("fixed:"), "{}", stdout(&o));
+    assert_eq!(
+        state_of(&e).by_rom_id(row.rom_id).unwrap().unwrap().status,
+        blowcart::state::Status::Remote
+    );
+}
+
+#[test]
+fn doctor_reports_part_files() {
+    let e = synced();
+    let tmp = e.home.path().join("Emulation/roms/.blowcart/tmp");
+    fs::create_dir_all(&tmp).unwrap();
+    fs::write(tmp.join("9.part"), vec![0u8; 8 * 1024 * 1024]).unwrap();
+    let o = cmd(&e).arg("doctor").output().unwrap();
+    assert!(
+        stdout(&o).contains(&format!(
+            "warn: 1 unfinished download (8.0 MB) in {}",
+            tmp.display()
+        )),
+        "{}",
+        stdout(&o)
+    );
+}
+
+#[test]
+fn doctor_fails_without_config() {
+    let e = env(None);
+    let o = cmd(&e).arg("doctor").output().unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stdout(&o).contains("fail: no config"), "{}", stdout(&o));
 }
