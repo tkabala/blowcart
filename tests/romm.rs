@@ -310,3 +310,31 @@ fn download_404_says_run_sync() {
     .unwrap_err();
     assert!(format!("{err:#}").contains("run sync"), "{err:#}");
 }
+
+#[test]
+fn download_stall_errors_and_keeps_partial() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let h = std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = s.read(&mut buf);
+        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\nabcde")
+            .unwrap();
+        s.flush().unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(4)); // stall, stay open
+    });
+    let c = Romm::new(BaseUrl::parse(&format!("http://{addr}")).unwrap(), None)
+        .unwrap()
+        .with_download_timeout(std::time::Duration::from_millis(500))
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("A.sfc");
+    let start = std::time::Instant::now();
+    let r = c.download(7, "A.sfc", &dest, &mut |_, _| Flow::Continue);
+    assert!(r.is_err());
+    assert!(start.elapsed() < std::time::Duration::from_secs(3));
+    assert_eq!(std::fs::read(&dest).unwrap(), b"abcde");
+    h.join().unwrap();
+}

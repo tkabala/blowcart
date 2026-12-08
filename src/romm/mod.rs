@@ -18,6 +18,7 @@ use types::{Page, TokenExchange};
 pub use types::{Platform, Rom, RomMetadatum};
 
 const DEFAULT_PAGE_SIZE: u64 = 500;
+const DOWNLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 const PROGRESS_EVERY: Duration = Duration::from_millis(100);
 
 /// What a progress callback wants the download to do next.
@@ -38,7 +39,7 @@ pub enum Download {
 pub struct Romm {
     base: BaseUrl,
     http: Client,
-    /// No total timeout, so a big ROM can take as long as it needs.
+    /// Per-read timeout (see `DOWNLOAD_STALL_TIMEOUT`), not a total one.
     dl_http: Client,
     token: Option<String>,
     page_size: u64,
@@ -74,12 +75,14 @@ impl Romm {
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(60))
             .build()?;
-        // reqwest 0.12's blocking client has no read timeout, so the only
-        // choice for long transfers is no total timeout at all.
+        // On a streamed blocking Response, `timeout` applies to each read
+        // (fresh deadline per call), not the whole transfer; it also covers
+        // the wait for headers. So a big ROM may take as long as it likes,
+        // but a stalled connection errors after 60 s.
         let dl_http = Client::builder()
             .user_agent(concat!("blowcart/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(10))
-            .timeout(None)
+            .timeout(DOWNLOAD_STALL_TIMEOUT)
             .build()?;
         Ok(Romm {
             base,
@@ -88,6 +91,16 @@ impl Romm {
             token,
             page_size: DEFAULT_PAGE_SIZE,
         })
+    }
+
+    /// Replaces the download stall timeout (per read, including headers).
+    pub fn with_download_timeout(mut self, t: Duration) -> Result<Romm> {
+        self.dl_http = Client::builder()
+            .user_agent(concat!("blowcart/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(t)
+            .build()?;
+        Ok(self)
     }
 
     pub fn with_page_size(mut self, n: u64) -> Romm {
