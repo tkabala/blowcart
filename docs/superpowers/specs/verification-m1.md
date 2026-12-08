@@ -4,7 +4,7 @@ Run on 2026-12-08 on a real device, not the dev VM. The VM was stuck at first bo
 
 - **Device:** ASUS ROG Ally, SteamOS 3.9.5 (build 20261023.100), glibc 2.43
 - **Frontend:** EmuDeck, ES-DE AppImage, `MediaDirectory` = `~/Emulation/tools/downloaded_media`
-- **Server:** RomM 5.4.1 at `http://192.168.88.10:8081`, 15 platforms, about 5700 ROMs
+- **Server:** RomM 5.4.1 at on the local network, 15 platforms, about 5700 ROMs
 - **Binary:** release build from `m1-library`, copied with `DEPLOY_HOST=deck@… DEPLOY_PORT=22 dev/vm/deploy.sh`
 
 ## Results

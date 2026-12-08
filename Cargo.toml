@@ -2,6 +2,12 @@
 name = "blowcart"
 version = "0.1.0"
 edition = "2024"
+description = "Your whole RomM library in ES-DE: games download when you launch them."
+license = "MIT"
+repository = "https://github.com/tkabala/blowcart"
+readme = "README.md"
+keywords = ["romm", "es-de", "emudeck", "steamos", "emulation"]
+categories = ["command-line-utilities", "games"]
 
 [dependencies]
 anyhow = "1.0.105"
