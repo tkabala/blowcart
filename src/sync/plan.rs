@@ -85,9 +85,10 @@ pub trait Fs {
 }
 
 /// A file name we can safely put in a system directory: one normal path
-/// component, no separators, no NUL.
+/// component, no separators, no NUL, at most 255 bytes.
 pub fn safe_name(name: &str) -> bool {
-    if name.is_empty() || name.contains(['/', '\0']) {
+    // 255 bytes: the longest file name ext4, btrfs and exFAT allow.
+    if name.is_empty() || name.len() > 255 || name.contains(['/', '\0']) {
         return false;
     }
     let mut parts = Path::new(name).components();
@@ -101,7 +102,8 @@ pub fn safe_name(name: &str) -> bool {
 /// remote game claimed.
 ///
 /// 1. Multi-file (or a folder holding one file) → skip until M3. A file name
-///    that isn't a plain name → skip.
+///    that isn't a plain name → skip. A skipped game we already know keeps
+///    its row untouched.
 /// 2. Every state row owns its current path. Games we already know are planned
 ///    first, so a path already ours never goes to a newcomer, whatever order
 ///    RomM lists games in.
@@ -140,12 +142,19 @@ pub fn plan(remote: &[RemoteGame], state: &[GameRow], fs: &dyn Fs) -> Vec<Action
 
     for game in remote {
         let rom = &game.rom;
-        if rom.has_multiple_files || rom.has_nested_single_file {
-            actions.push(skip(game, SkipReason::MultiFile));
-            continue;
-        }
-        if !safe_name(&rom.fs_name) {
-            actions.push(skip(game, SkipReason::BadName));
+        let reason = if rom.has_multiple_files || rom.has_nested_single_file {
+            Some(SkipReason::MultiFile)
+        } else if !safe_name(&rom.fs_name) {
+            Some(SkipReason::BadName)
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            // RomM still has it: a known game keeps its row as it is.
+            if by_id.contains_key(&rom.id) {
+                kept.insert(rom.id);
+            }
+            actions.push(skip(game, reason));
             continue;
         }
         let Some(row) = by_id.get(&rom.id) else {
@@ -232,8 +241,13 @@ const GUARD_MIN_GAMES: usize = 20;
 /// rather than real removals: more than half of all known games, or every
 /// game of a system, would go. `None` when the removals look ordinary.
 pub fn removal_guard(actions: &[Action], state: &[GameRow]) -> Option<String> {
+    // Orphaned rows are never removed: leave them out of both counts.
+    let state: Vec<&GameRow> = state
+        .iter()
+        .filter(|r| r.status != Status::Orphaned)
+        .collect();
     let mut known: HashMap<&str, usize> = HashMap::new();
-    for row in state {
+    for row in &state {
         *known.entry(row.system.as_str()).or_default() += 1;
     }
     let mut going: HashMap<&str, usize> = HashMap::new();
@@ -283,5 +297,8 @@ mod tests {
         for bad in ["", ".", "..", "../x", "a/b", "/x", "x/", "a\0b"] {
             assert!(!safe_name(bad), "{bad:?}");
         }
+        // Longer than a file name may be (255 bytes on Linux filesystems).
+        assert!(safe_name(&"a".repeat(255)));
+        assert!(!safe_name(&"é".repeat(128)));
     }
 }

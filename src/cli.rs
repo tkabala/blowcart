@@ -202,6 +202,13 @@ fn sync_cmd(dry_run: bool, allow_mass_removal: bool) -> Result<i32> {
     for w in &summary.warnings {
         eprintln!("warning: {w}");
     }
+    if !summary.failed_systems.is_empty() {
+        eprintln!(
+            "error: not synced: {} (see the warnings above); the next sync retries",
+            summary.failed_systems.join(", ")
+        );
+        return Ok(1);
+    }
     Ok(0)
 }
 

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -26,6 +26,9 @@ pub struct Summary {
     /// Problems that didn't stop the sync: a cover download, a gamelist that
     /// doesn't parse, a skipped name, a system that failed.
     pub warnings: Vec<String>,
+    /// Systems left unchanged this run (an error, or a gamelist that doesn't
+    /// parse); their changes are retried on the next run.
+    pub failed_systems: Vec<String>,
 }
 
 /// The real filesystem, under `paths.roms_dir`.
@@ -46,7 +49,13 @@ impl Fs for RealFs<'_> {
 
 /// Carries out `actions`, one ES-DE system at a time: placeholder files, then
 /// the state rows (one transaction), then `gamelist.xml`, then covers. A system
-/// whose `gamelist.xml` doesn't parse is skipped with a warning and left as is.
+/// that fails, or whose `gamelist.xml` doesn't parse, is left as is, reported
+/// in `failed_systems`, and doesn't stop the others.
+///
+/// Games moving between systems are vacated first, in a pass of their own: a
+/// game whose old system can't be vacated isn't created in the new one, so its
+/// state row keeps pointing at the old system and the next run retries the
+/// whole move.
 pub fn apply(
     actions: &[Action],
     paths: &EsdePaths,
@@ -80,13 +89,61 @@ pub fn apply(
         };
         by_system.entry(system).or_default().push(action);
     }
-    // One system failing (a disk error, a clash in state) must not stop the
-    // others: it's reported and retried on the next run.
-    for (system, actions) in by_system {
-        if let Err(e) = apply_system(system, &actions, paths, state, romm, &mut summary) {
-            summary
-                .warnings
-                .push(format!("{system}: not synced: {e:#}"));
+
+    let mut run = |system: &str, actions: &[&Action], summary: &mut Summary| {
+        let done = match apply_system(system, actions, paths, state, romm, summary) {
+            Ok(done) => done,
+            Err(e) => {
+                summary
+                    .warnings
+                    .push(format!("{system}: not synced: {e:#}"));
+                false
+            }
+        };
+        if !done {
+            summary.failed_systems.push(system.to_string());
+        }
+        done
+    };
+
+    // Pass 1: vacate the old systems of moved games.
+    let mut stuck: HashSet<u64> = HashSet::new();
+    for (system, actions) in &by_system {
+        let vacates: Vec<&Action> = actions
+            .iter()
+            .copied()
+            .filter(|a| matches!(a, Action::Vacate { .. }))
+            .collect();
+        if !vacates.is_empty() && !run(system, &vacates, &mut summary) {
+            stuck.extend(vacates.iter().filter_map(|a| match a {
+                Action::Vacate { row } => Some(row.rom_id),
+                _ => None,
+            }));
+        }
+    }
+
+    // Pass 2: everything else, minus moves whose old system wasn't vacated.
+    for (system, actions) in &by_system {
+        if summary.failed_systems.iter().any(|f| f == system) {
+            continue;
+        }
+        let mut rest = Vec::new();
+        for action in actions {
+            match action {
+                Action::Vacate { .. } => {}
+                Action::CreatePlaceholder { game } | Action::LinkLocal { game }
+                    if stuck.contains(&game.rom.id) =>
+                {
+                    summary.warnings.push(format!(
+                        "{system}/{}: not moved here yet, its old system failed",
+                        game.rom.fs_name
+                    ));
+                }
+                _ => rest.push(*action),
+            }
+        }
+        if !rest.is_empty() {
+            run(system, &rest, &mut summary);
         }
     }
     Ok(summary)
@@ -99,7 +156,7 @@ fn apply_system(
     state: &mut State,
     romm: &Romm,
     summary: &mut Summary,
-) -> Result<()> {
+) -> Result<bool> {
     // Check the gamelist parses before touching anything for this system.
     let gl_path = paths.gamelist(system);
     let existing = match fs::read_to_string(&gl_path) {
@@ -112,12 +169,14 @@ fn apply_system(
             "{system}: skipped, {} does not parse ({e:#}); fix or remove it",
             gl_path.display()
         ));
-        return Ok(());
+        return Ok(false);
     }
 
     let dir = paths.system_dir(system);
     fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
 
+    // Counted into `summary` only once the state is committed.
+    let mut n = Summary::default();
     let mut rows: Vec<GameRow> = Vec::new();
     let mut gone: Vec<u64> = Vec::new();
     let mut upserts: Vec<(String, GameMeta)> = Vec::new();
@@ -135,7 +194,7 @@ fn apply_system(
         }
         if let Action::RemoveManaged { .. } = action {
             gone.push(row.rom_id);
-            summary.removed += 1;
+            n.removed += 1;
         }
     }
 
@@ -148,15 +207,15 @@ fn apply_system(
                     rows.push(new_row(game, Status::Remote));
                     upserts.push((rel.clone(), meta(&game.rom)));
                     covers.push((rel.clone(), &game.rom));
-                    summary.created += 1;
+                    n.created += 1;
                 } else {
                     rows.push(new_row(game, Status::LinkedLocal));
-                    summary.linked += 1;
+                    n.linked += 1;
                 }
             }
             Action::LinkLocal { game } => {
                 rows.push(new_row(game, Status::LinkedLocal));
-                summary.linked += 1;
+                n.linked += 1;
             }
             Action::UpdateMeta { game, row } | Action::Relink { game, row, .. } => {
                 if let Action::Relink { old_id, .. } = action {
@@ -168,6 +227,10 @@ fn apply_system(
                     size: game.rom.fs_size_bytes,
                     ..row.clone()
                 };
+                if row.status == Status::Orphaned {
+                    // Back in RomM: ours again.
+                    updated.status = Status::Local;
+                }
                 if row.status == Status::Remote {
                     let target = &game.rom.fs_name;
                     if write_placeholder(&dir.join(target), &game.rom)? {
@@ -188,7 +251,7 @@ fn apply_system(
                     covers.push((updated.rel_path.clone(), &game.rom));
                 }
                 if matches!(action, Action::Relink { .. }) || updated != *row {
-                    summary.updated += 1;
+                    n.updated += 1;
                 }
                 rows.push(updated);
             }
@@ -197,12 +260,17 @@ fn apply_system(
                     status: Status::Orphaned,
                     ..row.clone()
                 });
-                summary.orphaned += 1;
+                n.orphaned += 1;
             }
         }
     }
 
     state.replace_all(&gone, &rows)?;
+    summary.created += n.created;
+    summary.linked += n.linked;
+    summary.updated += n.updated;
+    summary.removed += n.removed;
+    summary.orphaned += n.orphaned;
 
     if !upserts.is_empty() || !removals.is_empty() {
         let xml = gamelist::merge(existing.as_deref(), &upserts, &removals)?;
@@ -218,7 +286,7 @@ fn apply_system(
                 .push(format!("{system}/{rel}: cover not downloaded: {e:#}"));
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Writes a placeholder for `rom`. `Ok(false)` means a real file is there.

@@ -418,6 +418,36 @@ fn removal_guard_allows_normal_churn() {
     );
 }
 
+#[test]
+fn skipped_known_game_keeps_its_row() {
+    let r = row(1, "A.sfc", Status::Local);
+    let mut g = game(1, "A.sfc");
+    g.rom.has_nested_single_file = true;
+    let mut bad = game(2, "../B.sfc");
+    bad.rom.id = 2;
+    let r2 = row(2, "B.sfc", Status::Remote);
+    let a = plan(&[g, bad], &[r, r2], &FakeFs::default());
+    assert!(a.iter().all(|x| matches!(x, Action::Skip { .. })), "{a:?}");
+}
+
+#[test]
+fn removal_guard_ignores_orphaned_rows() {
+    let mut state = rows("snes", 30, 1);
+    state.extend(rows("gb", 30, 100));
+    state.push(GameRow {
+        system: "gb".into(),
+        ..row(999, "Old.gb", Status::Orphaned)
+    });
+    // gb vanishes from RomM; its orphan can't be removed and mustn't hide that.
+    let remote: Vec<RemoteGame> = state[..30]
+        .iter()
+        .map(|r| game(r.rom_id, &r.rel_path))
+        .collect();
+    let a = plan(&remote, &state, &FakeFs::default());
+    let msg = removal_guard(&a, &state).expect("should refuse");
+    assert!(msg.contains("all 30 games in gb"), "{msg}");
+}
+
 // ---- apply, end to end ---------------------------------------------------
 
 /// Every file under `dir` (following symlinks) with its contents.
@@ -742,4 +772,74 @@ fn name_collision_is_warned_by_name() {
         "{:?}",
         s.warnings
     );
+}
+
+#[test]
+fn failed_vacate_keeps_the_game_in_its_old_system_until_it_works() {
+    let e = env();
+    sync_once(&e);
+    let h = e.home.path();
+    let old_gl = h.join("ES-DE/gamelists/snes/gamelist.xml");
+    let good = fs::read_to_string(&old_gl).unwrap();
+    fs::write(&old_gl, "<gameList><game>").unwrap();
+
+    // The platform now maps to "zzz", but snes can't be vacated.
+    let moved = remote_as(&e, "zzz");
+    let s = sync_with(&e, &moved);
+    assert!(s.failed_systems.contains(&"snes".to_string()), "{s:?}");
+    assert_eq!(s.created, 0, "{s:?}");
+    assert!(
+        !h.join("Emulation/roms/zzz/Chrono Trigger (USA).sfc")
+            .exists()
+    );
+    let state = State::open(&h.join("state.db")).unwrap();
+    assert_eq!(state.by_rom_id(101).unwrap().unwrap().system, "snes");
+    drop(state);
+
+    // Fixed: the next run completes the move.
+    fs::write(&old_gl, good).unwrap();
+    let s = sync_with(&e, &moved);
+    assert!(s.failed_systems.is_empty(), "{s:?}");
+    assert!(
+        !h.join("Emulation/roms/snes/Chrono Trigger (USA).sfc")
+            .exists()
+    );
+    assert!(
+        !fs::read_to_string(&old_gl)
+            .unwrap()
+            .contains("Chrono Trigger")
+    );
+    assert!(blowcart::placeholder::is_placeholder(
+        &h.join("Emulation/roms/zzz/Chrono Trigger (USA).sfc")
+    ));
+}
+
+#[test]
+fn failed_system_is_reported_and_not_counted() {
+    let e = env();
+    let dir = e.home.path().join("Emulation/roms/snes");
+    fs::remove_dir(&dir).unwrap();
+    fs::write(&dir, b"x").unwrap();
+    let s = sync_once(&e);
+    assert_eq!(s.failed_systems, ["snes"]);
+    assert_eq!((s.created, s.linked), (0, 0), "{s:?}");
+}
+
+#[test]
+fn orphaned_game_back_in_romm_is_local_again() {
+    let e = env();
+    sync_once(&e);
+    let h = e.home.path();
+    // As if Chrono Trigger had been downloaded, then left RomM.
+    let rom = h.join("Emulation/roms/snes/Chrono Trigger (USA).sfc");
+    fs::write(&rom, b"downloaded").unwrap();
+    let mut state = State::open(&h.join("state.db")).unwrap();
+    let mut r = state.by_rom_id(101).unwrap().unwrap();
+    r.status = Status::Orphaned;
+    state.upsert_all(&[r]).unwrap();
+    drop(state);
+
+    sync_once(&e);
+    let state = State::open(&h.join("state.db")).unwrap();
+    assert_eq!(state.by_rom_id(101).unwrap().unwrap().status, Status::Local);
 }
