@@ -16,4 +16,4 @@ Run on 2026-12-09 on the ASUS ROG Ally (SteamOS 3.9.5, EmuDeck, ES-DE AppImage) 
 
 - The zenity window renders at a poor resolution in Game Mode (small, scaled up by gamescope). M4's full-screen egui window replaces it.
 - PSX games aren't wrapped yet: they are all multi-file in this library (M3).
-- Not checked: whether ES-DE shows an error popup after a cancel (blowcart exits 1). Look at it on the next M3 device run.
+- After a cancel (blowcart exits 1), ES-DE shows no error popup and returns to the game list, so the exit code stays 1.
