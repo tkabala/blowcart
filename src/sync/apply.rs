@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -97,8 +97,20 @@ pub fn apply(
         by_system.entry(system).or_default().push(action);
     }
 
+    // Each game's current Rom, for the exact cover extension of a vacated game.
+    let roms: HashMap<u64, &Rom> = actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::CreatePlaceholder { game }
+            | Action::LinkLocal { game }
+            | Action::UpdateMeta { game, .. }
+            | Action::Relink { game, .. } => Some((game.rom.id, &game.rom)),
+            _ => None,
+        })
+        .collect();
+
     let mut run = |system: &str, actions: &[&Action], summary: &mut Summary| {
-        let done = match apply_system(system, actions, paths, state, romm, summary) {
+        let done = match apply_system(system, actions, paths, state, romm, &roms, summary) {
             Ok(done) => done,
             Err(e) => {
                 summary
@@ -162,6 +174,7 @@ fn apply_system(
     paths: &EsdePaths,
     state: &mut State,
     romm: &Romm,
+    roms: &HashMap<u64, &Rom>,
     summary: &mut Summary,
 ) -> Result<bool> {
     // Check the gamelist parses before touching anything for this system.
@@ -189,6 +202,9 @@ fn apply_system(
     let mut upserts: Vec<(String, GameMeta)> = Vec::new();
     let mut removals: Vec<String> = Vec::new();
     let mut covers: Vec<(String, &Rom)> = Vec::new();
+    // Covers of placeholders we removed: (rom_id, rel path, exact extension if
+    // the game is known). Deleted once the state is committed.
+    let mut stale_covers: Vec<(u64, String, Option<String>)> = Vec::new();
 
     // Removals first, so a path freed in this run can be reused by a create.
     for action in actions {
@@ -198,7 +214,11 @@ fn apply_system(
         // A linked game's file and entry are the user's: state only.
         if row.status != Status::LinkedLocal && remove_placeholder(&dir.join(&row.rel_path))? {
             removals.push(row.rel_path.clone());
-            remove_covers(paths, system, &row.rel_path);
+            let ext = match action {
+                Action::Vacate { .. } => roms.get(&row.rom_id).map(|r| cover_ext(r).to_string()),
+                _ => None,
+            };
+            stale_covers.push((row.rom_id, row.rel_path.clone(), ext));
         }
         if let Action::RemoveManaged { .. } = action {
             gone.push(row.rom_id);
@@ -259,7 +279,8 @@ fn apply_system(
                     {
                         removals.push(row.rel_path.clone());
                         if stem(&row.rel_path) != stem(target) {
-                            remove_covers(paths, system, &row.rel_path);
+                            let ext = Some(cover_ext(&game.rom).to_string());
+                            stale_covers.push((row.rom_id, row.rel_path.clone(), ext));
                         }
                     }
                     if !written {
@@ -288,6 +309,17 @@ fn apply_system(
     }
 
     state.replace_all(&gone, &rows)?;
+    // A cover is shared by games with the same stem (`Game.sfc`, `Game.smc`):
+    // keep it while another game here still uses it.
+    let now = state.all()?;
+    for (id, rel, ext) in stale_covers {
+        let shared = now
+            .iter()
+            .any(|r| r.rom_id != id && r.system == system && stem(&r.rel_path) == stem(&rel));
+        if !shared {
+            remove_covers(paths, system, &rel, ext.as_deref());
+        }
+    }
     summary.created += n.created;
     summary.linked += n.linked;
     summary.updated += n.updated;
@@ -377,10 +409,15 @@ fn cover_ext(rom: &Rom) -> &str {
     }
 }
 
-/// Deletes the cover we may have written for `rel`, whatever its extension
-/// (the game it came from isn't always known). A missing cover is fine.
-fn remove_covers(paths: &EsdePaths, system: &str, rel: &str) {
-    for ext in ["png", "jpg", "jpeg", "webp"] {
+/// Deletes the cover we wrote for `rel`: the one with extension `ext`, or
+/// with any extension we could have written when the game isn't known.
+/// A missing cover is fine.
+fn remove_covers(paths: &EsdePaths, system: &str, rel: &str, ext: Option<&str>) {
+    let exts = match ext {
+        Some(ext) => vec![ext],
+        None => vec!["png", "jpg", "jpeg", "webp"],
+    };
+    for ext in exts {
         let _ = fs::remove_file(paths.cover(system, stem(rel), ext));
     }
 }

@@ -983,3 +983,59 @@ fn relink_onto_gone_linked_file_creates_placeholder() {
     assert!(state.by_rom_id(1).unwrap().is_none());
     assert_eq!(state.by_rom_id(2).unwrap().unwrap().status, Status::Remote);
 }
+
+#[test]
+fn a_cover_shared_by_two_games_survives_one_leaving() {
+    let e = env();
+    sync_once(&e);
+    let cover = cover_of(&e, "snes", CT);
+    // Another game with the same stem and the same cover.
+    let mut remote = remote_as(&e, "snes");
+    let mut twin = remote[0].clone();
+    twin.rom.id = 500;
+    twin.rom.fs_name = format!("{CT}.smc");
+    remote.push(twin);
+    sync_with(&e, &remote);
+    assert!(cover.exists());
+
+    // The first leaves RomM, the second stays.
+    sync_with(&e, &remote[2..]);
+    assert!(
+        !e.home
+            .path()
+            .join(format!("Emulation/roms/snes/{CT}.sfc"))
+            .exists()
+    );
+    assert!(cover.exists());
+
+    // Renaming the survivor to another stem moves its cover.
+    let mut renamed = remote[2..].to_vec();
+    renamed[1].rom.fs_name = "Other.smc".into();
+    sync_with(&e, &renamed);
+    assert!(!cover.exists());
+    assert!(cover_of(&e, "snes", "Other").exists());
+}
+
+#[test]
+fn moving_or_renaming_removes_only_the_exact_cover_extension() {
+    let e = env();
+    sync_once(&e);
+    let jpg = |sys: &str, stem: &str| {
+        discover(e.home.path(), &EsdeOverrides::default())
+            .unwrap()
+            .cover(sys, stem, "jpg")
+    };
+    let mine = jpg("snes", CT);
+    fs::write(&mine, b"mine").unwrap();
+    sync_with(&e, &remote_as(&e, "sfc"));
+    assert!(!cover_of(&e, "snes", CT).exists());
+    assert_eq!(fs::read(&mine).unwrap(), b"mine");
+
+    let mine = jpg("sfc", CT);
+    fs::write(&mine, b"mine").unwrap();
+    let mut renamed = remote_as(&e, "sfc");
+    renamed[0].rom.fs_name = "Renamed.sfc".into();
+    sync_with(&e, &renamed);
+    assert!(!cover_of(&e, "sfc", CT).exists());
+    assert_eq!(fs::read(&mine).unwrap(), b"mine");
+}
