@@ -4,13 +4,20 @@ Your whole [RomM](https://github.com/rommapp/romm) library in [ES-DE](https://es
 
 blowcart lists every game from your RomM server in ES-DE without copying the library to your device first. The first time you press Play, it downloads the game and then launches it.
 
-> **Status: early development.** Built and tested first on SteamOS with EmuDeck (ASUS ROG Ally). Today it can put your RomM library into ES-DE as placeholders. Download on launch is the next milestone. Expect breaking changes.
+> **Status: early development.** Built and tested first on SteamOS with EmuDeck (ASUS ROG Ally). Today it can put your RomM library into ES-DE as placeholders and download a game when you launch it. Archives, multi-file games and a cache limit are next. Expect breaking changes.
 
 ## What works now
 
 - `blowcart login --url <RomM URL> --code <pairing code>` pairs with RomM using a pairing code from its web UI. No password is stored on the device.
 - `blowcart sync` adds every RomM game to ES-DE: a placeholder file, a `gamelist.xml` entry and cover art. Your own gamelist edits are kept.
+- `blowcart launch <rom> -- <emulator command>` is what ES-DE runs. A placeholder is downloaded first, with a progress window if zenity is available. Real files launch straight away.
+- `blowcart fetch <rom>` downloads one placeholder without launching it.
+- `blowcart doctor` checks the setup and re-adds the launch wrapper if it's missing.
 - `blowcart status` shows the games blowcart manages and any RomM platforms it can't map to an ES-DE system.
+
+### How launching works
+
+`sync` adds a wrapper to the systems it manages in ES-DE's `custom_systems/es_systems.xml`, so each launch command starts with `blowcart launch`. Files that aren't blowcart placeholders pass straight through to the emulator. Downloads resume, are checked against RomM's size and SHA-1, and need free space for the game. If EmuDeck resets that file, `doctor` or the next `sync` puts the wrapper back. `sync` waits while ES-DE is running, so run `blowcart doctor` after resetting EmuDeck.
 
 ## Roadmap
 

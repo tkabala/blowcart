@@ -43,7 +43,8 @@ Each system's launch command in `~/ES-DE/custom_systems/es_systems.xml` gets a p
 Evidence from the spike (ES-DE source, `es-app/src/FileData.cpp`):
 - `findEmulator()` finds `%EMULATOR_…%` with `command.find()` and replaces it in place, so the variable doesn't need to be the first token. ES-DE expands every variable before running the command, so the wrapper receives the final, expanded emulator command line.
 - On Linux, ES-DE waits for the launched process to exit unless RunInBackground is set, so the wrapper sees the session end.
-- A custom `<system>` entry **replaces the whole built-in entry with the same name**. To wrap a system we copy its full built-in definition, including every alternative-emulator command, and add the prefix to each. On the AppImage the built-in `resources/systems/linux/es_systems.xml` is inside the AppImage and is read from there.
+- A custom `<system>` entry **replaces the whole built-in entry with the same name**. To wrap a system we copy its full built-in definition, including every alternative-emulator command, and add the prefix to each. On the AppImage the built-in `resources/systems/linux/es_systems.xml` is inside the AppImage; `ES-DE.AppImage --appimage-extract usr/share/es-de/resources/systems/linux/es_systems.xml` extracts just that file (about 14 ms). A native install's `/usr/share/es-de/...` copy is used too, and `esde.appimage` in `config.toml` overrides the location. The built-in file is read only when a managed system isn't already in `custom_systems/es_systems.xml`.
+- ES-DE runs the command through `sh -c` (popen) and finds its directives anywhere in the command, so the prefix works for every built-in command. Systems copied from the built-in file carry a marker comment, so `uninstall` can remove them exactly.
 
 Approaches considered and rejected:
 - `game-start` hook: it can't cancel a launch or change which file is launched. It is kept in mind only as a possible safety net.
@@ -130,10 +131,11 @@ A built-in table from RomM platform slug (`fs_slug`) to ES-DE system name (for e
 1. If `rom-path` isn't a placeholder: if the file is unknown to `state` (the user's own ROM), `exec` `cmd` immediately, with no window and no noticeable delay. If it's a game we downloaded earlier, skip steps 2 and 3 and go on to step 4.
 2. Open the UI. If free space minus the game's size is below the limit, the `cache` module removes least-recently-played games first.
 3. `fetch`:
-   - Download into `<system>/.esrs/tmp/<id>.part`, resuming with Range requests.
-   - Check the hash, then unpack if needed.
-   - Multi-file contents go into `<system>/.esrs/<id>/`. The real `.m3u` points into that folder.
-   - Rename atomically over the placeholder. Update `state` to `local`.
+   - Download into `<roms_dir>/.blowcart/tmp/<id>.part` (with `<id>.lock` beside it), resuming with Range requests. The temp dir is outside every system dir on purpose: ES-DE can be set to show hidden files (`ShowHiddenFiles=true`), and a hidden folder inside a system dir would then be listed as games.
+   - Before starting, check free space (size + 64 MiB) and take the per-game lock. A stalled read times out after 60 s.
+   - Check size and SHA-1; on a mismatch, retry once from scratch. Then unpack if needed.
+   - Multi-file contents go into `<system>/.esrs/<id>/` (M3). The real `.m3u` points into that folder.
+   - Re-check that the target is still our placeholder, then rename atomically over it. Update `state` to `local`.
 4. Saves before play: sync negotiation for this game. Download operations run; conflicts open the conflict screen (see §5.3).
 5. Close the UI, replace the placeholder path in `cmd` with the final launch path (needed only when the path changed), run `cmd`, and wait. Record `last_played`.
 6. Saves after play: sync negotiation, then uploads. If this fails, the upload is queued in `state` and retried on the next `sync` or `launch`. It never blocks the return to ES-DE.
@@ -162,7 +164,8 @@ egui running full screen through eframe, with gilrs for gamepad input and the ke
 - **Progress screen:** cover, title, system, progress bar, speed, time remaining, and stage (downloading, verifying, unpacking, syncing saves). **B** cancels.
 - **Error screen:** a short message and the action to take. **A** retries where that makes sense, **B** goes back.
 - **Conflict screen:** two cards (this device / other device, with time and size). **A** picks the highlighted card.
-- With no display, or when `ESRS_HEADLESS=1` is set, progress is printed as lines on stderr.
+- Interim (M2): until egui arrives in M4, a zenity progress window (with Cancel) is used when there is a display and zenity is installed; otherwise progress goes to stderr.
+- With no display, or when `BLOWCART_HEADLESS=1` is set, progress is printed as lines on stderr.
 - Not yet verified: that the window is shown on top in SteamOS Game Mode (gamescope). The reasoning is that emulators launched by ES-DE appear fine, and our window is a child process in the same way. This is checked on the Ally with the probe in `dev/spike/` before the UI work begins.
 
 ## 8. Installation and distribution
@@ -183,20 +186,20 @@ egui running full screen through eframe, with gilrs for gamepad input and the ke
 | Level | Coverage |
 |---|---|
 | Unit | Placeholder writing and reading. Platform mapping. `gamelist.xml` merge, using real ES-DE files as test data and checking that ES-DE's own fields survive. Adding the `es_systems.xml` wrapper is safe to repeat and removing it restores the original, tested against the ES-DE built-in file and EmuDeck's file. Selecting the launch file. The order in which old games are removed. Matching sync-negotiation results to the right operations. |
-| Integration | The `romm` client against `wiremock`, using responses recorded from 5.4.1. `sync` and `launch` end-to-end against a temporary ES-DE folder layout. Optional: a real RomM 5.4.1 in Docker (`dev/romm/docker-compose.yml`). |
+| Integration | The `romm` client against `wiremock`, using responses recorded from 5.4.1. `sync` and `launch` end-to-end against a temporary ES-DE folder layout. Optional: a real RomM 5.4.1 in Docker (`dev/romm/`: generated files, with the live tests marked `#[ignore]`). |
 | VM | SteamOS in Desktop Mode (`dev/vm/vm.sh`) with EmuDeck and ES-DE, scripted over SSH: setup, sync, a launch through ES-DE, and confirming the file is in place and saves are uploaded. |
 | Device | A manual checklist on the Ally in Game Mode: window shown on top, gamepad works, cancel works, return to ES-DE, saves synced. |
 
 ## 10. Verifications still open (do these before the parts that depend on them)
 1. On the Ally: the progress window is shown on top in Game Mode. Use the throwaway probe in `dev/spike/`.
-2. In the VM: ES-DE ignores games inside hidden `.esrs/` folders.
+2. **Resolved (M2).** Whether ES-DE ignores games inside hidden folders: avoided. The author's ES-DE has `ShowHiddenFiles=true`, so the download temp dir lives at `<roms_dir>/.blowcart/tmp/`, outside every system dir. (`.esrs/<id>/` for M3 multi-file games still needs this check.)
 3. In the VM: what authentication RomM's RetroArch WebDAV endpoint accepts (client token or basic auth), and the RetroArch config keys.
 4. Against 5.4.1: exact request and response schemas (record `openapi.json`).
-5. In the VM: the AppImage's built-in `es_systems.xml` can be read without unpacking the whole AppImage (`--appimage-mount`, or reading the squashfs offset).
+5. **Resolved (M2).** `--appimage-extract usr/share/es-de/resources/systems/linux/es_systems.xml` extracts only that file in about 14 ms; no mount or squashfs reading needed.
 
 ## 11. Delivery order (milestones)
 1. **M1: library in ES-DE.** `config`, `romm` (auth, platforms, ROMs), `state`, `placeholder`, `esde` (paths, mapping, gamelist merge, media), and `sync`.
-2. **M2: play.** The wrapper in `custom_systems`, `launch` with terminal-only progress, `fetch` for single files, and `doctor`.
+2. **M2: play.** The wrapper in `custom_systems`, `launch` with an interim zenity progress window (stderr when there is no display or zenity; egui replaces it in M4), `fetch` for single files, and `doctor`.
 3. **M3: real games.** Archives, multi-disc and multi-file games, and the `cache` module.
 4. **M4: UI.** The egui progress, error and conflict screens with gamepad support.
 5. **M5: saves and play time.** RetroArch Cloud Sync setup, standalone emulator saves, play sessions.
