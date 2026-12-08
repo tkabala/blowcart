@@ -46,6 +46,7 @@ fn override_wins_over_setting() {
     let ov = EsdeOverrides {
         esde_dir: None,
         roms_dir: Some("/mnt/roms".into()),
+        ..Default::default()
     };
 
     let p = discover(home.path(), &ov).unwrap();

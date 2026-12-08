@@ -33,6 +33,9 @@ pub struct RommConfig {
 pub struct EsdeOverrides {
     pub esde_dir: Option<PathBuf>,
     pub roms_dir: Option<PathBuf>,
+    /// ES-DE AppImage to read the built-in systems file from.
+    #[serde(default)]
+    pub appimage: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
