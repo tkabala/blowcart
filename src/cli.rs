@@ -227,7 +227,10 @@ fn count(actions: &[Action]) -> Summary {
             Action::Vacate { .. } => {}
             Action::RemoveManaged { .. } => s.removed += 1,
             Action::MarkOrphaned { .. } => s.orphaned += 1,
-            Action::Skip { reason, .. } => *s.skipped.entry(*reason).or_default() += 1,
+            Action::Skip { reason, .. } => {
+                *s.skipped.entry(*reason).or_default() += 1;
+                s.warnings.extend(sync::skip_warning(a));
+            }
         }
     }
     s

@@ -27,6 +27,9 @@ pub enum Action {
         old_id: u64,
         game: RemoteGame,
         row: GameRow,
+        /// The old row is a linked file that is gone: write a placeholder
+        /// (status Remote) in this run instead of settling one run late.
+        link_gone: bool,
     },
     /// The game moved to another ES-DE system: remove our placeholder and
     /// entry from the old one. The state row is left for the action in the
@@ -209,12 +212,15 @@ pub fn plan(remote: &[RemoteGame], state: &[GameRow], fs: &dyn Fs) -> Vec<Action
             }
             Some(old_id) if !remote_ids.contains(&old_id) && !kept.contains(&old_id) => {
                 let row = by_id[&old_id];
+                let link_gone = row.status == Status::LinkedLocal
+                    && fs.kind(&row.system, &row.rel_path) != FileKind::Real;
                 kept.insert(old_id);
                 owner.insert(target, rom.id);
                 actions.push(Action::Relink {
                     old_id,
                     game: game.clone(),
                     row: row.clone(),
+                    link_gone,
                 });
             }
             Some(_) => actions.push(skip(game, SkipReason::NameCollision)),

@@ -15,6 +15,11 @@ const EMPTY_PAGE: &str = r#"{"items": [], "total": 0, "limit": 500, "offset": 0,
 /// A home with EmuDeck's layout, a mock RomM with the Task 7 fixtures (PS has
 /// one game, SNES three), and optionally a saved config.
 fn env(config: Option<&str>) -> Env {
+    env_with(config, EMPTY_PAGE)
+}
+
+/// `env`, with `platform3` as the page RomM serves for platform 3.
+fn env_with(config: Option<&str>, platform3: &str) -> Env {
     let home = tempfile::tempdir().unwrap();
     fs::create_dir_all(home.path().join("Emulation/roms")).unwrap();
     let mut server = mockito::Server::new();
@@ -40,7 +45,7 @@ fn env(config: Option<&str>) -> Env {
     server
         .mock("GET", "/api/roms")
         .match_query(Matcher::UrlEncoded("platform_ids".into(), "3".into()))
-        .with_body(EMPTY_PAGE)
+        .with_body(platform3)
         .create();
     for (offset, body) in [
         ("0", include_str!("fixtures/romm/roms_page1.json")),
@@ -228,4 +233,19 @@ fn login_keeps_a_config_it_cannot_parse() {
     assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
     assert!(stderr(&o).contains("config.toml"), "{}", stderr(&o));
     assert_eq!(fs::read_to_string(dir.join("config.toml")).unwrap(), broken);
+}
+
+#[test]
+fn dry_run_prints_skip_warnings() {
+    // Platform 3 (vectrex-xyz) maps onto snes and serves a game named like one
+    // of snes's.
+    let twin = include_str!("fixtures/romm/roms_page1.json")
+        .replace("\"id\": 101", "\"id\": 301")
+        .replace("\"id\": 102", "\"id\": 302");
+    let e = env_with(Some("[platform_map]\nvectrex-xyz = \"snes\"\n"), &twin);
+    let o = cmd(&e).args(["sync", "--dry-run"]).output().unwrap();
+    assert!(o.status.success(), "{}", stderr(&o));
+    let err = stderr(&o);
+    assert!(err.contains("warning:"), "{err}");
+    assert!(err.contains("name collision"), "{err}");
 }

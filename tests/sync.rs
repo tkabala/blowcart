@@ -164,7 +164,27 @@ fn relink_on_changed_id() {
         [Action::Relink {
             old_id: 1,
             game: game(9, "A.sfc"),
-            row: old
+            row: old,
+            link_gone: false
+        }]
+    );
+}
+
+#[test]
+fn relink_onto_a_gone_linked_file_says_so() {
+    let old = row(1, "A.sfc", Status::LinkedLocal);
+    let a = plan(
+        &[game(9, "A.sfc")],
+        std::slice::from_ref(&old),
+        &FakeFs::default(),
+    );
+    assert_eq!(
+        a,
+        [Action::Relink {
+            old_id: 1,
+            game: game(9, "A.sfc"),
+            row: old,
+            link_gone: true
         }]
     );
 }
@@ -842,4 +862,124 @@ fn orphaned_game_back_in_romm_is_local_again() {
     sync_once(&e);
     let state = State::open(&h.join("state.db")).unwrap();
     assert_eq!(state.by_rom_id(101).unwrap().unwrap().status, Status::Local);
+}
+
+// ---- covers and one-run settling -------------------------------------------
+
+const CT: &str = "Chrono Trigger (USA)";
+
+fn cover_of(e: &Env, system: &str, stem: &str) -> std::path::PathBuf {
+    discover(e.home.path(), &EsdeOverrides::default())
+        .unwrap()
+        .cover(system, stem, "png")
+}
+
+#[test]
+fn removed_game_loses_its_cover() {
+    let e = env();
+    sync_once(&e);
+    let cover = cover_of(&e, "snes", CT);
+    assert!(cover.exists());
+
+    sync_with(&e, &[]);
+
+    let h = e.home.path();
+    assert!(!h.join(format!("Emulation/roms/snes/{CT}.sfc")).exists());
+    let gl = fs::read_to_string(h.join("ES-DE/gamelists/snes/gamelist.xml")).unwrap();
+    assert!(!gl.contains("Chrono Trigger"), "{gl}");
+    assert!(!cover.exists());
+}
+
+#[test]
+fn vacated_and_renamed_games_move_their_cover() {
+    let e = env();
+    sync_once(&e);
+    let old = cover_of(&e, "snes", CT);
+    assert!(old.exists());
+
+    // A system move.
+    sync_with(&e, &remote_as(&e, "sfc"));
+    assert!(!old.exists());
+    let moved = cover_of(&e, "sfc", CT);
+    assert!(moved.exists());
+
+    // A rename in RomM.
+    let mut renamed = remote_as(&e, "sfc");
+    renamed[0].rom.fs_name = "Chrono Trigger (Renamed).sfc".into();
+    sync_with(&e, &renamed);
+    assert!(!moved.exists());
+    assert!(cover_of(&e, "sfc", "Chrono Trigger (Renamed)").exists());
+}
+
+#[test]
+fn linked_and_local_covers_are_kept() {
+    // LinkedLocal, removed from RomM.
+    let e = env();
+    let rom = e.home.path().join(format!("Emulation/roms/snes/{CT}.sfc"));
+    fs::write(&rom, b"mine").unwrap();
+    sync_once(&e);
+    let cover = cover_of(&e, "snes", CT);
+    fs::create_dir_all(cover.parent().unwrap()).unwrap();
+    fs::write(&cover, b"my cover").unwrap();
+    sync_with(&e, &[]);
+    assert_eq!(fs::read(&cover).unwrap(), b"my cover");
+
+    // Local, orphaned.
+    let e = env();
+    sync_once(&e);
+    let mut state = State::open(&e.home.path().join("state.db")).unwrap();
+    state.set_status(101, Status::Local).unwrap();
+    drop(state);
+    let cover = cover_of(&e, "snes", CT);
+    assert!(cover.exists());
+    sync_with(&e, &[]);
+    assert!(cover.exists());
+}
+
+#[test]
+fn rename_onto_real_file_removes_old_placeholder() {
+    let e = env();
+    sync_once(&e);
+    let h = e.home.path();
+    let snes = h.join("Emulation/roms/snes");
+    fs::write(snes.join("B.sfc"), b"real").unwrap();
+    let mut remote = remote_as(&e, "snes");
+    remote[0].rom.fs_name = "B.sfc".into();
+
+    sync_with(&e, &remote);
+
+    assert!(!snes.join(format!("{CT}.sfc")).exists());
+    assert_eq!(fs::read(snes.join("B.sfc")).unwrap(), b"real");
+    let gl = fs::read_to_string(h.join("ES-DE/gamelists/snes/gamelist.xml")).unwrap();
+    assert!(!gl.contains(&format!("./{CT}.sfc")), "{gl}");
+    let row = State::open(&h.join("state.db"))
+        .unwrap()
+        .by_rom_id(101)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (row.status, row.rel_path.as_str()),
+        (Status::LinkedLocal, "B.sfc")
+    );
+}
+
+#[test]
+fn relink_onto_gone_linked_file_creates_placeholder() {
+    let e = env();
+    let h = e.home.path();
+    let mut state = State::open(&h.join("state.db")).unwrap();
+    state.upsert(&row(1, "A.sfc", Status::LinkedLocal)).unwrap();
+    drop(state);
+    let mut remote = remote_as(&e, "snes");
+    remote.truncate(1);
+    remote[0].rom.id = 2;
+    remote[0].rom.fs_name = "A.sfc".into();
+
+    sync_with(&e, &remote);
+
+    let p = h.join("Emulation/roms/snes/A.sfc");
+    assert_eq!(blowcart::placeholder::read(&p).unwrap().unwrap().rom_id, 2);
+    let state = State::open(&h.join("state.db")).unwrap();
+    assert!(state.by_rom_id(1).unwrap().is_none());
+    assert_eq!(state.by_rom_id(2).unwrap().unwrap().status, Status::Remote);
 }

@@ -47,6 +47,21 @@ impl Fs for RealFs<'_> {
     }
 }
 
+/// The warning for a skipped game, if it needs one (multi-file games are
+/// expected, so they don't). Shared by `apply` and the dry run.
+pub fn skip_warning(action: &Action) -> Option<String> {
+    let Action::Skip { reason, path, .. } = action else {
+        return None;
+    };
+    match reason {
+        SkipReason::MultiFile => None,
+        SkipReason::NameCollision => Some(format!(
+            "{path}: skipped (name collision), another RomM game has the same file name"
+        )),
+        SkipReason::BadName => Some(format!("{path:?}: skipped, not a plain file name")),
+    }
+}
+
 /// Carries out `actions`, one ES-DE system at a time: placeholder files, then
 /// the state rows (one transaction), then `gamelist.xml`, then covers. A system
 /// that fails, or whose `gamelist.xml` doesn't parse, is left as is, reported
@@ -66,17 +81,9 @@ pub fn apply(
     let mut by_system: BTreeMap<&str, Vec<&Action>> = BTreeMap::new();
     for action in actions {
         let system = match action {
-            Action::Skip { reason, path, .. } => {
+            Action::Skip { reason, .. } => {
                 *summary.skipped.entry(*reason).or_default() += 1;
-                match reason {
-                    SkipReason::MultiFile => {}
-                    SkipReason::NameCollision => summary.warnings.push(format!(
-                        "{path}: skipped, another RomM game has the same file name"
-                    )),
-                    SkipReason::BadName => summary
-                        .warnings
-                        .push(format!("{path:?}: skipped, not a plain file name")),
-                }
+                summary.warnings.extend(skip_warning(action));
                 continue;
             }
             Action::CreatePlaceholder { game }
@@ -191,6 +198,7 @@ fn apply_system(
         // A linked game's file and entry are the user's: state only.
         if row.status != Status::LinkedLocal && remove_placeholder(&dir.join(&row.rel_path))? {
             removals.push(row.rel_path.clone());
+            remove_covers(paths, system, &row.rel_path);
         }
         if let Action::RemoveManaged { .. } = action {
             gone.push(row.rom_id);
@@ -218,8 +226,15 @@ fn apply_system(
                 n.linked += 1;
             }
             Action::UpdateMeta { game, row } | Action::Relink { game, row, .. } => {
-                if let Action::Relink { old_id, .. } = action {
+                let mut link_gone = false;
+                if let Action::Relink {
+                    old_id,
+                    link_gone: lg,
+                    ..
+                } = action
+                {
                     gone.push(*old_id);
+                    link_gone = *lg;
                 }
                 let mut updated = GameRow {
                     rom_id: game.rom.id,
@@ -231,20 +246,27 @@ fn apply_system(
                     // Back in RomM: ours again.
                     updated.status = Status::Local;
                 }
-                if row.status == Status::Remote {
+                if row.status == Status::Remote || link_gone {
                     let target = &game.rom.fs_name;
-                    if write_placeholder(&dir.join(target), &game.rom)? {
-                        if *target != row.rel_path && remove_placeholder(&dir.join(&row.rel_path))?
-                        {
-                            // Renamed in RomM: move the placeholder and entry.
-                            removals.push(row.rel_path.clone());
+                    updated.status = Status::Remote;
+                    let written = write_placeholder(&dir.join(target), &game.rom)?;
+                    // Renamed in RomM: the old placeholder, entry and cover
+                    // go, whether the new name got a placeholder or a real
+                    // file is already there.
+                    if row.status == Status::Remote
+                        && *target != row.rel_path
+                        && remove_placeholder(&dir.join(&row.rel_path))?
+                    {
+                        removals.push(row.rel_path.clone());
+                        if stem(&row.rel_path) != stem(target) {
+                            remove_covers(paths, system, &row.rel_path);
                         }
-                        updated.rel_path = target.clone();
-                    } else {
+                    }
+                    if !written {
                         // The user put a real file there: it's theirs now.
                         updated.status = Status::LinkedLocal;
-                        updated.rel_path = target.clone();
                     }
+                    updated.rel_path = target.clone();
                 }
                 if matches!(updated.status, Status::Remote | Status::Local) {
                     upserts.push((updated.rel_path.clone(), meta(&game.rom)));
@@ -331,11 +353,7 @@ fn fetch_cover(paths: &EsdePaths, system: &str, rel: &str, rom: &Rom, romm: &Rom
     let Some(url_path) = rom.path_cover_large.as_deref().filter(|p| !p.is_empty()) else {
         return Ok(());
     };
-    let file = url_path.split('?').next().unwrap_or(url_path);
-    let ext = match file.rsplit_once('.') {
-        Some((_, ext)) if !ext.is_empty() && ext.len() <= 4 && !ext.contains('/') => ext,
-        _ => "png",
-    };
+    let ext = cover_ext(rom);
     let dest = paths.cover(system, stem(rel), ext);
     if dest.exists() {
         return Ok(());
@@ -347,6 +365,24 @@ fn fetch_cover(paths: &EsdePaths, system: &str, rel: &str, rom: &Rom, romm: &Rom
     io::Write::write_all(&mut tmp, &bytes)?;
     tmp.persist(&dest)?;
     Ok(())
+}
+
+/// The extension `fetch_cover` gives `rom`'s cover.
+fn cover_ext(rom: &Rom) -> &str {
+    let url_path = rom.path_cover_large.as_deref().unwrap_or_default();
+    let file = url_path.split('?').next().unwrap_or(url_path);
+    match file.rsplit_once('.') {
+        Some((_, ext)) if !ext.is_empty() && ext.len() <= 4 && !ext.contains('/') => ext,
+        _ => "png",
+    }
+}
+
+/// Deletes the cover we may have written for `rel`, whatever its extension
+/// (the game it came from isn't always known). A missing cover is fine.
+fn remove_covers(paths: &EsdePaths, system: &str, rel: &str) {
+    for ext in ["png", "jpg", "jpeg", "webp"] {
+        let _ = fs::remove_file(paths.cover(system, stem(rel), ext));
+    }
 }
 
 /// The file name without its extension, as ES-DE names media files.
