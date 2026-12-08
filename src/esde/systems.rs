@@ -87,6 +87,10 @@ fn wrap_edits(doc: &str, sys: &Node, prefix: &str, edits: &mut Vec<Edit>) -> Res
     {
         let abs = c.inner.start + sys.inner.start..c.inner.end + sys.inner.start;
         let text = &doc[abs.clone()];
+        // `<command/>` and `<command></command>` have nothing to run: leave them.
+        if doc[c.raw.clone()].ends_with("/>") || text.trim().is_empty() {
+            continue;
+        }
         match ours(text) {
             Some((s, e)) if text[s..e] == *prefix => {}
             Some((s, e)) => {
@@ -139,10 +143,10 @@ fn system_list(doc: &str) -> Result<(Node, Vec<Node>)> {
 }
 
 /// Puts the launch prefix on every command of `systems`. A system missing from
-/// `custom` is copied from `builtin` and added at the end.
+/// `custom` is copied from `builtin` (if given) and added at the end.
 pub fn wrap(
     custom: Option<&str>,
-    builtin: &str,
+    builtin: Option<&str>,
     systems: &[String],
     prefix: &str,
 ) -> Result<Wrapped> {
@@ -180,6 +184,10 @@ pub fn wrap(
             }
             continue;
         }
+        let Some(builtin) = builtin else {
+            missing.push(sys.clone());
+            continue;
+        };
         if built.is_none() {
             built = Some(system_list(builtin).context("ES-DE's built-in systems file")?);
         }
@@ -349,8 +357,13 @@ pub fn ensure(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e).with_context(|| format!("reading {}", file.display())),
     };
-    let builtin = builtin_xml(home, ov)?;
-    let w = wrap(custom.as_deref(), &builtin, systems, &prefix)?;
+    // Read ES-DE's own file only if a system has to be copied from it.
+    let mut w = wrap(custom.as_deref(), None, systems, &prefix)?;
+    if !w.missing.is_empty()
+        && let Ok(builtin) = builtin_xml(home, ov)
+    {
+        w = wrap(custom.as_deref(), Some(&builtin), systems, &prefix)?;
+    }
     if custom.as_deref() != Some(w.xml.as_str()) {
         if let Some(orig) = &custom {
             let bak = file.with_file_name(format!("es_systems.xml.{APP}.bak"));

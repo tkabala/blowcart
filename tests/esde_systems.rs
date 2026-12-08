@@ -30,7 +30,7 @@ fn commands(xml: &str, name: &str) -> Vec<String> {
 
 #[test]
 fn wraps_emudeck_entry_in_place() {
-    let w = wrap(Some(EMUDECK), BUILTIN, &names(&["n3ds"]), P).unwrap();
+    let w = wrap(Some(EMUDECK), Some(BUILTIN), &names(&["n3ds"]), P).unwrap();
     assert_eq!(w.changed, ["n3ds"]);
     assert!(w.missing.is_empty());
     let before = commands(EMUDECK, "n3ds");
@@ -44,7 +44,7 @@ fn wraps_emudeck_entry_in_place() {
 
 #[test]
 fn copies_builtin_system() {
-    let w = wrap(Some(EMUDECK), BUILTIN, &names(&["snes"]), P).unwrap();
+    let w = wrap(Some(EMUDECK), Some(BUILTIN), &names(&["snes"]), P).unwrap();
     assert_eq!(w.changed, ["snes"]);
     assert!(w.xml.contains("<name>snes</name>"));
     assert!(
@@ -64,7 +64,7 @@ fn copies_builtin_system() {
 
 #[test]
 fn keeps_directives_and_non_rom_commands() {
-    let w = wrap(None, BUILTIN, &names(&["adam"]), P).unwrap();
+    let w = wrap(None, Some(BUILTIN), &names(&["adam"]), P).unwrap();
     let orig = commands(BUILTIN, "adam");
     let new = commands(&w.xml, "adam");
     assert!(orig.iter().any(|c| c.contains("%STARTDIR%=~/.mame")));
@@ -77,8 +77,8 @@ fn keeps_directives_and_non_rom_commands() {
 #[test]
 fn idempotent() {
     let sys = names(&["n3ds", "snes"]);
-    let a = wrap(Some(EMUDECK), BUILTIN, &sys, P).unwrap();
-    let b = wrap(Some(&a.xml), BUILTIN, &sys, P).unwrap();
+    let a = wrap(Some(EMUDECK), Some(BUILTIN), &sys, P).unwrap();
+    let b = wrap(Some(&a.xml), Some(BUILTIN), &sys, P).unwrap();
     assert_eq!(a.xml, b.xml);
     assert!(b.changed.is_empty());
 }
@@ -87,8 +87,8 @@ fn idempotent() {
 fn stale_prefix_replaced() {
     let sys = names(&["n3ds", "snes"]);
     let old = "/old/blowcart launch %ROM% -- ";
-    let a = wrap(Some(EMUDECK), BUILTIN, &sys, old).unwrap();
-    let b = wrap(Some(&a.xml), BUILTIN, &sys, P).unwrap();
+    let a = wrap(Some(EMUDECK), Some(BUILTIN), &sys, old).unwrap();
+    let b = wrap(Some(&a.xml), Some(BUILTIN), &sys, P).unwrap();
     assert_eq!(b.changed, ["n3ds", "snes"]);
     for s in ["n3ds", "snes"] {
         for c in commands(&b.xml, s) {
@@ -101,14 +101,14 @@ fn stale_prefix_replaced() {
 
 #[test]
 fn unwrap_restores_original() {
-    let w = wrap(Some(EMUDECK), BUILTIN, &names(&["n3ds", "snes"]), P).unwrap();
+    let w = wrap(Some(EMUDECK), Some(BUILTIN), &names(&["n3ds", "snes"]), P).unwrap();
     assert_ne!(w.xml, EMUDECK);
     assert_eq!(unwrap(&w.xml).unwrap(), EMUDECK);
 }
 
 #[test]
 fn unknown_system_reported() {
-    let w = wrap(Some(EMUDECK), BUILTIN, &names(&["nosuch"]), P).unwrap();
+    let w = wrap(Some(EMUDECK), Some(BUILTIN), &names(&["nosuch"]), P).unwrap();
     assert_eq!(w.missing, ["nosuch"]);
     assert!(w.changed.is_empty());
     assert_eq!(w.xml, EMUDECK);
@@ -116,7 +116,7 @@ fn unknown_system_reported() {
 
 #[test]
 fn no_custom_file() {
-    let w = wrap(None, BUILTIN, &names(&["gb"]), P).unwrap();
+    let w = wrap(None, Some(BUILTIN), &names(&["gb"]), P).unwrap();
     assert!(w.xml.starts_with("<?xml version=\"1.0\"?>\n<systemList>\n"));
     assert!(w.xml.trim_end().ends_with("</systemList>"));
     assert_eq!(w.xml.matches("<system>").count(), 1);
@@ -147,4 +147,68 @@ fn builtin_from_fake_appimage() {
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     let xml = builtin_xml(home.path(), &EsdeOverrides::default()).unwrap();
     assert_eq!(xml, "<systemList>fake</systemList>");
+}
+
+#[test]
+fn empty_commands_left_alone() {
+    let doc = "<systemList>\n<system><name>x</name>\n<command/>\n<command></command>\n<command>  </command>\n<command>emu %ROM%</command>\n</system>\n</systemList>\n";
+    let w = wrap(Some(doc), None, &names(&["x"]), P).unwrap();
+    assert_eq!(w.changed, ["x"]);
+    assert!(
+        w.xml
+            .contains("<command/>\n<command></command>\n<command>  </command>\n")
+    );
+    assert_eq!(w.xml.matches(P).count(), 1);
+    let again = wrap(Some(&w.xml), None, &names(&["x"]), P).unwrap();
+    assert_eq!(again.xml, w.xml);
+    assert!(again.changed.is_empty());
+    assert_eq!(unwrap(&w.xml).unwrap(), doc);
+    let only = "<systemList>\n<system><name>y</name><command/><command></command></system>\n</systemList>\n";
+    let w = wrap(Some(only), None, &names(&["y"]), P).unwrap();
+    assert_eq!(w.xml, only);
+    assert!(w.changed.is_empty());
+}
+
+#[test]
+fn ensure_needs_no_builtin_when_system_present() {
+    use blowcart::esde::paths::EsdePaths;
+    use blowcart::esde::systems::ensure;
+    let home = tempfile::tempdir().unwrap();
+    let esde = home.path().join("ES-DE");
+    std::fs::create_dir_all(esde.join("custom_systems")).unwrap();
+    std::fs::write(esde.join("custom_systems/es_systems.xml"), EMUDECK).unwrap();
+    let paths = EsdePaths {
+        esde_dir: esde.clone(),
+        roms_dir: home.path().join("roms"),
+        media_dir: home.path().join("media"),
+    };
+    let ov = EsdeOverrides {
+        appimage: Some(home.path().join("missing.AppImage")),
+        ..Default::default()
+    };
+    let w = ensure(
+        &paths,
+        home.path(),
+        &ov,
+        &names(&["n3ds"]),
+        Path::new("/x/blowcart"),
+    )
+    .unwrap();
+    assert_eq!(w.changed, ["n3ds"]);
+    let text = std::fs::read_to_string(esde.join("custom_systems/es_systems.xml")).unwrap();
+    assert!(text.contains("/x/blowcart launch %ROM% -- %EMULATOR_AZAHAR% %ROM%"));
+    assert!(
+        esde.join("custom_systems/es_systems.xml.blowcart.bak")
+            .exists()
+    );
+    // A missing system with no ES-DE available is reported, not an error.
+    let w = ensure(
+        &paths,
+        home.path(),
+        &ov,
+        &names(&["snes"]),
+        Path::new("/x/blowcart"),
+    )
+    .unwrap();
+    assert_eq!(w.missing, ["snes"]);
 }
