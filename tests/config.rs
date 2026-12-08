@@ -36,7 +36,7 @@ fn save_then_load_roundtrips() {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(
         &path,
-        "[romm]\nurl = \"http://192.168.1.2:8081\"\n[platform_map]\nps = \"psx-custom\"\n",
+        "[romm]\nurl = \"http://192.168.1.2:8081\"\n[platform_map]\npsx = \"psx-custom\"\n",
     )
     .unwrap();
     let cfg = config::load(&path).unwrap();
@@ -46,7 +46,7 @@ fn save_then_load_roundtrips() {
 
     assert_eq!(again.romm.url.as_str(), "http://192.168.1.2:8081");
     assert_eq!(
-        again.platform_map.get("ps").map(String::as_str),
+        again.platform_map.get("psx").map(String::as_str),
         Some("psx-custom")
     );
 }

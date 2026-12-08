@@ -108,7 +108,7 @@ Detection reads the first 64 bytes and checks the magic line, so it's cheap. Mul
 **Launch-file selection at sync time.** If RomM's file is an archive and the system's `<extension>` list includes `.zip` or `.7z`, the archive is kept as is. Otherwise the placeholder uses the extension of the extracted launch file, and the archive is unpacked when the game is fetched.
 
 ### 4.2 Platform mapping
-A built-in table from RomM platform slug (`fs_slug`) to ES-DE system name (for example `ps` → `psx`, `n64` → `n64`, `gba` → `gba`), with overrides in `config.toml`. Unmapped platforms are skipped and listed in `sync` output and in `status`.
+A built-in table from RomM platform slug (`fs_slug`) to ES-DE system name (for example `psx` → `psx`, `ngc` → `gc`, `3ds` → `n3ds`; keys are RomM's universal slugs from `backend/utils/platform_slugs.py`, not IGDB slugs), with overrides in `config.toml`. Unmapped platforms are skipped and listed in `sync` output and in `status`.
 
 ## 5. Data flow
 
