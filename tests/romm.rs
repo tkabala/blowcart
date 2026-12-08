@@ -1,5 +1,5 @@
 use blowcart::config::BaseUrl;
-use blowcart::romm::Romm;
+use blowcart::romm::{Download, Flow, Romm};
 use mockito::Matcher;
 
 const PLATFORMS: &str = include_str!("fixtures/romm/platforms.json");
@@ -131,4 +131,182 @@ fn cover_bytes_fetches_resource() {
 #[test]
 fn esde_running_false_in_test_env() {
     assert!(!blowcart::esde::running::esde_running());
+}
+
+// ---- download ----
+
+fn dl(
+    c: &Romm,
+    name: &str,
+    dest: &std::path::Path,
+    cb: &mut dyn FnMut(u64, Option<u64>) -> Flow,
+) -> anyhow::Result<Download> {
+    c.download(7, name, dest, cb)
+}
+
+#[test]
+fn download_whole_file() {
+    let mut server = mockito::Server::new();
+    let m = server
+        .mock("GET", "/api/roms/7/content/A.sfc")
+        .match_query(Matcher::UrlEncoded("purpose".into(), "play".into()))
+        .match_header("authorization", "Bearer tok")
+        .with_status(200)
+        .with_body("0123456789")
+        .create();
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("A.sfc");
+    let mut last = None;
+    let r = dl(
+        &client(&server, Some("tok")),
+        "A.sfc",
+        &dest,
+        &mut |d, t| {
+            last = Some((d, t));
+            Flow::Continue
+        },
+    )
+    .unwrap();
+    assert!(matches!(r, Download::Complete));
+    assert_eq!(last, Some((10, Some(10))));
+    assert_eq!(std::fs::read(&dest).unwrap(), b"0123456789");
+    m.assert();
+}
+
+#[test]
+fn download_resumes_with_range() {
+    let mut server = mockito::Server::new();
+    let m = server
+        .mock("GET", "/api/roms/7/content/A.sfc")
+        .match_query(Matcher::Any)
+        .match_header("range", "bytes=4-")
+        .with_status(206)
+        .with_header("content-range", "bytes 4-9/10")
+        .with_body("456789")
+        .create();
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("A.sfc");
+    std::fs::write(&dest, b"0123").unwrap();
+    let mut last = None;
+    let r = dl(
+        &client(&server, Some("tok")),
+        "A.sfc",
+        &dest,
+        &mut |d, t| {
+            last = Some((d, t));
+            Flow::Continue
+        },
+    )
+    .unwrap();
+    assert!(matches!(r, Download::Complete));
+    assert_eq!(last, Some((10, Some(10))));
+    assert_eq!(std::fs::read(&dest).unwrap(), b"0123456789");
+    m.assert();
+}
+
+#[test]
+fn download_restarts_when_range_ignored() {
+    let mut server = mockito::Server::new();
+    let m = server
+        .mock("GET", "/api/roms/7/content/A.sfc")
+        .match_query(Matcher::Any)
+        .with_status(200)
+        .with_body("0123456789")
+        .create();
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("A.sfc");
+    std::fs::write(&dest, b"junk").unwrap();
+    let r = dl(&client(&server, None), "A.sfc", &dest, &mut |_, _| {
+        Flow::Continue
+    })
+    .unwrap();
+    assert!(matches!(r, Download::Complete));
+    assert_eq!(std::fs::read(&dest).unwrap(), b"0123456789");
+    m.assert();
+}
+
+#[test]
+fn download_416_means_complete() {
+    let mut server = mockito::Server::new();
+    let m = server
+        .mock("GET", "/api/roms/7/content/A.sfc")
+        .match_query(Matcher::Any)
+        .match_header("range", "bytes=10-")
+        .with_status(416)
+        .create();
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("A.sfc");
+    std::fs::write(&dest, b"0123456789").unwrap();
+    let r = dl(&client(&server, None), "A.sfc", &dest, &mut |_, _| {
+        Flow::Continue
+    })
+    .unwrap();
+    assert!(matches!(r, Download::Complete));
+    assert_eq!(std::fs::read(&dest).unwrap(), b"0123456789");
+    m.assert();
+}
+
+#[test]
+fn download_cancel_keeps_partial() {
+    let mut server = mockito::Server::new();
+    let body = vec![7u8; 300_000];
+    let _m = server
+        .mock("GET", "/api/roms/7/content/A.sfc")
+        .match_query(Matcher::Any)
+        .with_status(200)
+        .with_body(body.clone())
+        .create();
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("A.sfc");
+    let r = dl(&client(&server, None), "A.sfc", &dest, &mut |_, _| {
+        Flow::Cancel
+    })
+    .unwrap();
+    assert!(matches!(r, Download::Cancelled));
+    let got = std::fs::read(&dest).unwrap();
+    assert!(!got.is_empty() && got.len() <= body.len());
+    assert!(got.iter().all(|b| *b == 7));
+}
+
+#[test]
+fn download_encodes_file_name() {
+    let mut server = mockito::Server::new();
+    let m = server
+        .mock(
+            "GET",
+            "/api/roms/7/content/Pok%C3%A9mon%20%26%20Friends%20%231%20(Japan).sfc",
+        )
+        .match_query(Matcher::Any)
+        .with_status(200)
+        .with_body("x")
+        .create();
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("out");
+    dl(
+        &client(&server, None),
+        "Pokémon & Friends #1 (Japan).sfc",
+        &dest,
+        &mut |_, _| Flow::Continue,
+    )
+    .unwrap();
+    m.assert();
+}
+
+#[test]
+fn download_404_says_run_sync() {
+    let mut server = mockito::Server::new();
+    let _m = server
+        .mock("GET", "/api/roms/7/content/A.sfc")
+        .match_query(Matcher::Any)
+        .with_status(404)
+        .create();
+    let dir = tempfile::tempdir().unwrap();
+    let err = dl(
+        &client(&server, None),
+        "A.sfc",
+        &dir.path().join("A.sfc"),
+        &mut |_, _| Flow::Continue,
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("run sync"), "{err:#}");
 }

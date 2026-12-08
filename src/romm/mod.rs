@@ -2,7 +2,10 @@
 
 mod types;
 
-use std::time::Duration;
+use std::fs::OpenOptions;
+use std::io::{Read, Write};
+use std::path::Path;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use reqwest::StatusCode;
@@ -15,12 +18,53 @@ use types::{Page, TokenExchange};
 pub use types::{Platform, Rom, RomMetadatum};
 
 const DEFAULT_PAGE_SIZE: u64 = 500;
+const PROGRESS_EVERY: Duration = Duration::from_millis(100);
+
+/// What a progress callback wants the download to do next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Flow {
+    Continue,
+    Cancel,
+}
+
+/// How a download ended (errors are `Err`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Download {
+    Complete,
+    /// Stopped by the callback; the partial file is kept for a later resume.
+    Cancelled,
+}
 
 pub struct Romm {
     base: BaseUrl,
     http: Client,
+    /// No total timeout, so a big ROM can take as long as it needs.
+    dl_http: Client,
     token: Option<String>,
     page_size: u64,
+}
+
+/// Percent-encodes one URL path segment (everything but unreserved and `()!'*`).
+fn encode_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z'
+            | b'a'..=b'z'
+            | b'0'..=b'9'
+            | b'-'
+            | b'.'
+            | b'_'
+            | b'~'
+            | b'('
+            | b')'
+            | b'!'
+            | b'\''
+            | b'*' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
 }
 
 impl Romm {
@@ -30,9 +74,17 @@ impl Romm {
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(60))
             .build()?;
+        // reqwest 0.12's blocking client has no read timeout, so the only
+        // choice for long transfers is no total timeout at all.
+        let dl_http = Client::builder()
+            .user_agent(concat!("blowcart/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(None)
+            .build()?;
         Ok(Romm {
             base,
             http,
+            dl_http,
             token,
             page_size: DEFAULT_PAGE_SIZE,
         })
@@ -94,6 +146,101 @@ impl Romm {
         };
         let resp = self.send(self.auth(self.http.get(url)), "download cover")?;
         Ok(resp.bytes()?.to_vec())
+    }
+
+    /// Downloads a ROM file into `dest`, appending when `dest` already exists
+    /// (resume via `Range`). The callback gets `(bytes in dest, total if known)`.
+    pub fn download(
+        &self,
+        rom_id: u64,
+        file_name: &str,
+        dest: &Path,
+        on_progress: &mut dyn FnMut(u64, Option<u64>) -> Flow,
+    ) -> Result<Download> {
+        let url = format!(
+            "{}?purpose=play",
+            self.base.join(&format!(
+                "/api/roms/{rom_id}/content/{}",
+                encode_segment(file_name)
+            ))
+        );
+        let have = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
+        let mut req = self.auth(self.dl_http.get(url));
+        if have > 0 {
+            req = req.header(reqwest::header::RANGE, format!("bytes={have}-"));
+        }
+        let mut resp = req
+            .send()
+            .with_context(|| format!("download: can't reach RomM at {}", self.base))?;
+        let status = resp.status();
+        if status == StatusCode::RANGE_NOT_SATISFIABLE && have > 0 {
+            return Ok(Download::Complete);
+        }
+        if status == StatusCode::NOT_FOUND {
+            return Err(anyhow!(
+                "download: RomM no longer has this file (404); run sync to refresh the library"
+            ));
+        }
+        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+            return Err(anyhow!(
+                "download: RomM said {status}: token rejected, run login again ('{APP} login')"
+            ));
+        }
+        if !status.is_success() {
+            return Err(anyhow!("download: RomM said {status}"));
+        }
+
+        let resumed = status == StatusCode::PARTIAL_CONTENT;
+        let mut file = if resumed {
+            OpenOptions::new().append(true).open(dest)
+        } else {
+            // Server ignored the Range: start over.
+            OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(dest)
+        }
+        .with_context(|| format!("can't open {}", dest.display()))?;
+        let mut done = if resumed { have } else { 0 };
+        let total = if resumed {
+            resp.headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.rsplit('/').next())
+                .and_then(|t| t.parse::<u64>().ok())
+                .or(resp.content_length().map(|l| l + have))
+        } else {
+            resp.content_length()
+        };
+
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut last_report: Option<Instant> = None;
+        loop {
+            let n = resp.read(&mut buf).context("download interrupted")?;
+            if n == 0 {
+                break;
+            }
+            file.write_all(&buf[..n])
+                .with_context(|| format!("can't write {}", dest.display()))?;
+            done += n as u64;
+            if last_report.is_none_or(|t| t.elapsed() >= PROGRESS_EVERY) {
+                last_report = Some(Instant::now());
+                if on_progress(done, total) == Flow::Cancel {
+                    file.flush()?;
+                    return Ok(Download::Cancelled);
+                }
+            }
+        }
+        file.flush()?;
+        if let Some(t) = total
+            && done < t
+        {
+            return Err(anyhow!("download ended early ({done} of {t} bytes)"));
+        }
+        // The file is whole: a Cancel now has nothing left to stop.
+        on_progress(done, total.or(Some(done)));
+        Ok(Download::Complete)
     }
 
     fn get(&self, path: &str) -> RequestBuilder {
