@@ -1,0 +1,39 @@
+# Local, throwaway RomM 5.4.1 for blowcart live tests. Dev-only secrets below.
+services:
+  romm:
+    image: rommapp/romm:5.4.1
+    container_name: blowcart-romm
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8085:8080"
+    environment:
+      DB_HOST: romm-db
+      DB_NAME: romm
+      DB_USER: romm
+      DB_PASSWD: romm-dev-only
+      ROMM_AUTH_SECRET_KEY: "0000000000000000000000000000000000000000000000000000000000000000dev"
+    volumes:
+      - ./data/library:/romm/library
+      - ./data/assets:/romm/assets
+      - ./data/resources:/romm/resources
+      - ./data/config:/romm/config
+    depends_on:
+      romm-db:
+        condition: service_healthy
+  romm-db:
+    image: mariadb:11
+    container_name: blowcart-romm-db
+    restart: unless-stopped
+    environment:
+      MARIADB_ROOT_PASSWORD: root-dev-only
+      MARIADB_DATABASE: romm
+      MARIADB_USER: romm
+      MARIADB_PASSWORD: romm-dev-only
+    volumes:
+      - ./data/mysql:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      start_period: 30s
+      interval: 10s
+      timeout: 5s
+      retries: 10

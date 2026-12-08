@@ -1,3 +1,5 @@
 dev/vm/data/
 /target
 .superpowers/
+dev/romm/data/
+dev/romm/.env.test
