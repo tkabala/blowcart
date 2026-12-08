@@ -16,6 +16,9 @@ use crate::state::{GameRow, State, Status};
 pub struct Summary {
     pub created: usize,
     pub linked: usize,
+    /// Known games whose state changed (new id, hash, size, path or status).
+    /// Unchanged games still get their gamelist entry and missing cover
+    /// refreshed, but aren't counted.
     pub updated: usize,
     pub removed: usize,
     pub orphaned: usize,
@@ -165,8 +168,10 @@ fn apply_system(
                     upserts.push((updated.rel_path.clone(), meta(&game.rom)));
                     covers.push((updated.rel_path.clone(), &game.rom));
                 }
+                if matches!(action, Action::Relink { .. }) || updated != *row {
+                    summary.updated += 1;
+                }
                 rows.push(updated);
-                summary.updated += 1;
             }
             Action::MarkOrphaned { row } => {
                 rows.push(GameRow {
@@ -236,7 +241,8 @@ fn new_row(game: &RemoteGame, status: Status) -> GameRow {
 }
 
 fn fetch_cover(paths: &EsdePaths, system: &str, rel: &str, rom: &Rom, romm: &Romm) -> Result<()> {
-    let Some(url_path) = rom.path_cover_large.as_deref() else {
+    // RomM sends "" (not null) for a game with no cover.
+    let Some(url_path) = rom.path_cover_large.as_deref().filter(|p| !p.is_empty()) else {
         return Ok(());
     };
     let file = url_path.split('?').next().unwrap_or(url_path);

@@ -339,8 +339,9 @@ fn sync_twice_settles() {
             second.removed,
             second.orphaned
         ),
-        (0, 0, 2, 0, 0)
+        (0, 0, 0, 0, 0)
     );
+    assert!(second.warnings.is_empty(), "{:?}", second.warnings);
     let mut after = tree(e.home.path());
     // SQLite may touch its own files; compare everything else.
     after.retain(|k, _| !k.starts_with("state.db"));
@@ -394,4 +395,21 @@ fn unparsable_gamelist_skips_system_untouched() {
             .next()
             .is_none()
     );
+}
+
+#[test]
+fn changed_game_counts_as_updated() {
+    let e = env();
+    sync_once(&e);
+    // Pretend RomM changed Chrono Trigger's size since the last sync.
+    let mut state = State::open(&e.home.path().join("state.db")).unwrap();
+    let mut r = state.by_rom_id(101).unwrap().unwrap();
+    r.size += 1;
+    state.upsert_all(&[r]).unwrap();
+    drop(state);
+
+    let second = sync_once(&e);
+    assert_eq!(second.updated, 1);
+    let state = State::open(&e.home.path().join("state.db")).unwrap();
+    assert_eq!(state.by_rom_id(101).unwrap().unwrap().size, 4194304);
 }
