@@ -349,3 +349,58 @@ fn fetch_exdev_rechecks_target_after_copy() {
     );
     assert_eq!(status(&e), Status::Remote);
 }
+
+#[test]
+fn fetch_refuses_when_placeholder_rewritten() {
+    let mut server = mockito::Server::new();
+    mock_ok(&mut server, BODY);
+    let mut e = good();
+    let rom = e.rom.clone();
+    let new = Placeholder {
+        rom_id: 7,
+        sha1: Some("ab".repeat(20)),
+        size: 999,
+    };
+    let rewrite = {
+        let new = new.clone();
+        move || placeholder::write(&rom, &new).unwrap()
+    };
+    let free = |_: &Path| u64::MAX;
+    let env = FetchEnv {
+        free_space: &free,
+        before_rename: &rewrite,
+        ..FetchEnv::default()
+    };
+    let mut p = Fake::new();
+    let err = fetch_with(
+        &e.paths,
+        &mut e.state,
+        &client(&server),
+        &e.rom,
+        &mut p,
+        &env,
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("changed"), "{err:#}");
+    assert_eq!(placeholder::read(&e.rom).unwrap(), Some(new));
+}
+
+#[test]
+fn progress_total_falls_back_to_placeholder_size() {
+    let mut server = mockito::Server::new();
+    server
+        .mock("GET", "/api/roms/7/content/A.sfc")
+        .match_query(mockito::Matcher::Any)
+        .with_status(200)
+        .with_chunked_body(|w| w.write_all(BODY))
+        .create();
+    let mut e = good();
+    let mut p = Fake::new();
+    fetch(&e.paths, &mut e.state, &client(&server), &e.rom, &mut p).unwrap();
+    assert!(!p.updates.is_empty());
+    assert!(
+        p.updates.iter().all(|u| u.1 == Some(BODY.len() as u64)),
+        "{:?}",
+        p.updates
+    );
+}

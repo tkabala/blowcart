@@ -124,6 +124,13 @@ impl Progress for StderrProgress {
     }
 }
 
+/// Escapes text for zenity's Pango markup (`--progress` always parses it).
+fn escape_markup(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 pub struct ZenityProgress {
     child: Child,
     rate: Rate,
@@ -135,7 +142,7 @@ impl ZenityProgress {
         let mut cmd = Command::new("zenity");
         cmd.arg("--progress")
             .arg(format!("--title={APP}"))
-            .arg(format!("--text={}", title.replace('&', "&amp;")))
+            .arg(format!("--text={}", escape_markup(title)))
             .args(["--percentage=0", "--time-remaining"]);
         Self::spawn_with(cmd)
     }
@@ -208,9 +215,9 @@ impl Progress for ZenityProgress {
     fn error(&mut self, message: &str) {
         self.close();
         let _ = Command::new("zenity")
-            .args(["--error", "--no-wrap"])
+            .args(["--error", "--no-wrap", "--no-markup"])
             .arg(format!("--title={APP}"))
-            .arg(format!("--text={}", message.replace('&', "&amp;")))
+            .arg(format!("--text={message}"))
             .status();
     }
 }
@@ -224,6 +231,11 @@ impl Drop for ZenityProgress {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn markup_escaped() {
+        assert_eq!(escape_markup("A & <B>"), "A &amp; &lt;B&gt;");
+    }
 
     #[test]
     fn stderr_line_format() {

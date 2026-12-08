@@ -37,7 +37,18 @@ pub struct Wrapped {
 /// The text put in front of each command for the executable `exe`.
 pub fn prefix_for(exe: &Path) -> Result<String> {
     let s = exe.to_str().context("executable path is not UTF-8")?;
-    if s.is_empty() || s.contains(|c: char| c.is_whitespace() || "<>&\"'%".contains(c)) {
+    if !exe.is_absolute() {
+        bail!("the executable path {s:?} is not absolute");
+    }
+    let name = exe.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    if name != APP {
+        bail!("the binary must be named {APP} (found {name}); rename it");
+    }
+    // ES-DE runs commands through `sh -c`, so keep to characters it leaves alone.
+    if !s
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "/._+-".contains(c))
+    {
         bail!(
             "can't put {s:?} in front of ES-DE commands: it has spaces or special characters; install {APP} somewhere else"
         );

@@ -125,8 +125,17 @@ fn no_custom_file() {
 }
 
 #[test]
-fn prefix_rejects_whitespace() {
+fn prefix_rejects_bad_paths() {
     assert!(prefix_for(Path::new("/a b/blowcart")).is_err());
+    assert!(prefix_for(Path::new("/a/$HOME/blowcart")).is_err());
+    assert!(prefix_for(Path::new("blowcart")).is_err());
+    assert!(prefix_for(Path::new("bin/blowcart")).is_err());
+    let e = prefix_for(Path::new("/a/blowcart-x86_64")).unwrap_err();
+    assert!(e.to_string().contains("must be named blowcart"), "{e}");
+    assert_eq!(
+        prefix_for(Path::new("/home/deck/.local/bin/blowcart")).unwrap(),
+        "/home/deck/.local/bin/blowcart launch %ROM% -- "
+    );
     assert_eq!(
         prefix_for(Path::new("/a/blowcart")).unwrap(),
         "/a/blowcart launch %ROM% -- "

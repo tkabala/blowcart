@@ -17,7 +17,9 @@ blowcart lists every game from your RomM server in ES-DE without copying the lib
 
 ### How launching works
 
-`sync` adds a wrapper to the systems it manages in ES-DE's `custom_systems/es_systems.xml`, so each launch command starts with `blowcart launch`. Files that aren't blowcart placeholders pass straight through to the emulator. Downloads resume, are checked against RomM's size and SHA-1, and need free space for the game. If EmuDeck resets that file, `doctor` or the next `sync` puts the wrapper back. `sync` waits while ES-DE is running, so run `blowcart doctor` after resetting EmuDeck.
+`sync` adds a wrapper to the systems it manages in ES-DE's `custom_systems/es_systems.xml`, so each launch command starts with `blowcart launch`. Files that aren't blowcart placeholders pass straight through to the emulator. Downloads resume, are checked against RomM's size and SHA-1, and need free space for the game. If EmuDeck resets that file, `doctor` or the next `sync` puts the wrapper back. While ES-DE is running, `sync` defers its library changes but still repairs the wrapper, which takes effect after ES-DE restarts.
+
+The wrapper points at the blowcart binary that last ran `sync` or `doctor`. If you move or delete that binary, run `blowcart doctor` from the new location. The original file is kept as `custom_systems/es_systems.xml.blowcart.bak`.
 
 ## Roadmap
 

@@ -166,10 +166,28 @@ fn map_platforms(
     (mapped, unmapped)
 }
 
+/// Whether ES-DE runs. Debug builds let tests fake it with `BLOWCART_TEST_ESDE_RUNNING=1`.
+fn esde_is_running() -> bool {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("BLOWCART_TEST_ESDE_RUNNING").is_some() {
+        return true;
+    }
+    running::esde_running()
+}
+
 fn sync_cmd(dry_run: bool, allow_mass_removal: bool) -> Result<i32> {
     let (cfg, romm) = connect()?;
-    if !dry_run && running::esde_running() {
+    let esde_up = !dry_run && esde_is_running();
+    if esde_up {
         println!("deferred: ES-DE is running");
+        // custom_systems is only read at ES-DE's startup, so repairing the
+        // wrapper now is safe; it takes effect after a restart.
+        if let Ok(paths) = paths::discover(&home(), &cfg.esde) {
+            let (_, changed) = install_wrapper(&cfg, &paths, false);
+            if changed {
+                println!("launch wrapper: restart ES-DE to use it");
+            }
+        }
         return Ok(EXIT_DEFERRED);
     }
     let paths = paths::discover(&home(), &cfg.esde)?;
@@ -207,13 +225,14 @@ fn sync_cmd(dry_run: bool, allow_mass_removal: bool) -> Result<i32> {
                  nothing was changed. If those games really are gone (or you narrowed \
                  sync.platforms), run '{APP} sync --allow-mass-removal'."
             );
+            install_wrapper(&cfg, &paths, false);
             return Ok(1);
         }
         sync::apply(&actions, &paths, &mut state, &romm)?
     };
 
     print_summary(&summary);
-    let wrapper_ok = install_wrapper(&cfg, &paths, dry_run);
+    let (wrapper_ok, _) = install_wrapper(&cfg, &paths, dry_run);
     for p in &unmapped {
         println!(
             "unmapped platform: {} ({}), {} games",
@@ -235,8 +254,8 @@ fn sync_cmd(dry_run: bool, allow_mass_removal: bool) -> Result<i32> {
 
 /// Puts the launch wrapper on every system we have games for (or, in a dry
 /// run, says what would change). Never fails the sync: a problem is printed
-/// as a warning and reported as `false`.
-fn install_wrapper(cfg: &Config, paths: &paths::EsdePaths, dry_run: bool) -> bool {
+/// as a warning and reported as `false`. Returns `(ok, something changed)`.
+fn install_wrapper(cfg: &Config, paths: &paths::EsdePaths, dry_run: bool) -> (bool, bool) {
     let rows = match state_path().exists() {
         true => State::open(&state_path()).and_then(|s| s.all()),
         false => Ok(Vec::new()),
@@ -245,13 +264,13 @@ fn install_wrapper(cfg: &Config, paths: &paths::EsdePaths, dry_run: bool) -> boo
         Ok(rows) => rows.into_iter().map(|r| r.system).collect(),
         Err(e) => {
             eprintln!("warning: launch wrapper not installed: {e:#}; games will not download");
-            return false;
+            return (false, false);
         }
     };
     names.sort();
     names.dedup();
     if names.is_empty() {
-        return true;
+        return (true, false);
     }
     let result = std::env::current_exe()
         .map_err(anyhow::Error::from)
@@ -265,9 +284,10 @@ fn install_wrapper(cfg: &Config, paths: &paths::EsdePaths, dry_run: bool) -> boo
     match result {
         Err(e) => {
             eprintln!("warning: launch wrapper not installed: {e:#}; games will not download");
-            false
+            (false, false)
         }
         Ok(w) => {
+            let changed = !w.changed.is_empty();
             let verb = if dry_run {
                 "would be added to"
             } else {
@@ -277,7 +297,7 @@ fn install_wrapper(cfg: &Config, paths: &paths::EsdePaths, dry_run: bool) -> boo
                 println!("launch wrapper: {verb} {system}");
             }
             if w.missing.is_empty() {
-                return true;
+                return (true, changed);
             }
             let why = w.builtin_error.unwrap_or_else(|| {
                 format!("no ES-DE system definition for {}", w.missing.join(", "))
@@ -286,7 +306,7 @@ fn install_wrapper(cfg: &Config, paths: &paths::EsdePaths, dry_run: bool) -> boo
                 "warning: launch wrapper not installed for {}: {why}; games will not download",
                 w.missing.join(", ")
             );
-            false
+            (false, changed)
         }
     }
 }

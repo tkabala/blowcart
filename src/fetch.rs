@@ -128,7 +128,7 @@ fn run(
     let mut last_err = None;
     for _ in 0..2 {
         let outcome = romm.download(ph.rom_id, file_name, part, &mut |d, t| {
-            progress.update(d, t)
+            progress.update(d, t.or(Some(ph.size)))
         })?;
         if matches!(outcome, Download::Cancelled) {
             return Ok(Fetched::Cancelled);
@@ -150,16 +150,18 @@ fn run(
     }
 
     (env.before_rename)();
-    if !still_ours(rom_path, ph.rom_id) {
+    if !still_ours(rom_path, ph) {
         let _ = fs::remove_file(part);
         bail!("{} changed while downloading", rom_path.display());
     }
-    put_in_place(part, rom_path, ph.rom_id, env)?;
+    put_in_place(part, rom_path, ph, env)?;
     Ok(Fetched::Ready(rom_path.to_path_buf()))
 }
 
-fn still_ours(rom_path: &Path, rom_id: u64) -> bool {
-    matches!(placeholder::read(rom_path), Ok(Some(p)) if p.rom_id == rom_id)
+/// The file is still the placeholder the download started from (sync may have
+/// rewritten it for a changed game, which this download no longer matches).
+fn still_ours(rom_path: &Path, ph: &Placeholder) -> bool {
+    matches!(placeholder::read(rom_path), Ok(Some(p)) if p == *ph)
 }
 
 fn verify(part: &Path, ph: &Placeholder) -> Result<()> {
@@ -190,7 +192,7 @@ fn verify(part: &Path, ph: &Placeholder) -> Result<()> {
     Ok(())
 }
 
-fn put_in_place(part: &Path, dest: &Path, rom_id: u64, env: &FetchEnv) -> Result<()> {
+fn put_in_place(part: &Path, dest: &Path, ph: &Placeholder, env: &FetchEnv) -> Result<()> {
     match (env.rename)(part, dest) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == ErrorKind::CrossesDevices => {
@@ -201,7 +203,7 @@ fn put_in_place(part: &Path, dest: &Path, rom_id: u64, env: &FetchEnv) -> Result
                 File::open(&beside)?.sync_all()?;
                 (env.after_copy)();
                 // The copy can take minutes: a real file may have appeared.
-                if !still_ours(dest, rom_id) {
+                if !still_ours(dest, ph) {
                     bail!("{} changed while downloading", dest.display());
                 }
                 fs::rename(&beside, dest)?;

@@ -406,3 +406,27 @@ fn doctor_fails_without_config() {
     assert_eq!(o.status.code(), Some(1));
     assert!(stdout(&o).contains("fail: no config"), "{}", stdout(&o));
 }
+
+#[test]
+fn deferred_sync_still_repairs_wrapper() {
+    let e = synced();
+    fs::write(
+        custom_file(&e),
+        include_str!("fixtures/esde/es_systems_emudeck.xml"),
+    )
+    .unwrap();
+    let o = cmd(&e)
+        .env("BLOWCART_TEST_ESDE_RUNNING", "1")
+        .arg("sync")
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(75), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("deferred: ES-DE is running"), "{out}");
+    assert!(
+        out.contains("launch wrapper: restart ES-DE to use it"),
+        "{out}"
+    );
+    let xml = fs::read_to_string(custom_file(&e)).unwrap();
+    assert!(xml.contains(" launch %ROM% -- "), "{xml}");
+}

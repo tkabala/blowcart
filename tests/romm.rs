@@ -293,6 +293,27 @@ fn download_encodes_file_name() {
 }
 
 #[test]
+fn download_encodes_reserved_characters() {
+    let mut server = mockito::Server::new();
+    // `'` is a sub-delim RFC 3986 allows literally in a segment, and the encoder keeps it.
+    let m = server
+        .mock("GET", "/api/roms/7/content/100%25%3F%20a%2Fb%20Mario's.sfc")
+        .match_query(Matcher::Any)
+        .with_status(200)
+        .with_body("x")
+        .create();
+    let dir = tempfile::tempdir().unwrap();
+    dl(
+        &client(&server, None),
+        "100%? a/b Mario's.sfc",
+        &dir.path().join("out"),
+        &mut |_, _| Flow::Continue,
+    )
+    .unwrap();
+    m.assert();
+}
+
+#[test]
 fn download_404_says_run_sync() {
     let mut server = mockito::Server::new();
     let _m = server
