@@ -99,6 +99,20 @@ impl State {
         Ok(())
     }
 
+    /// Removes the `gone` rows, then upserts `rows`, in one transaction: all
+    /// of it or none.
+    pub fn replace_all(&mut self, gone: &[u64], rows: &[GameRow]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for id in gone {
+            tx.execute("DELETE FROM games WHERE rom_id = ?1", params![*id as i64])?;
+        }
+        for row in rows {
+            upsert_on(&tx, row)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn by_rom_id(&self, id: u64) -> Result<Option<GameRow>> {
         let sql = format!("SELECT {COLUMNS} FROM games WHERE rom_id = ?1");
         self.conn
@@ -267,5 +281,18 @@ mod tests {
         // Row 3 collides with row 1's path, so row 2 must not be saved either.
         assert!(st.upsert_all(&[row(2, "B.sfc"), row(3, "A.sfc")]).is_err());
         assert_eq!(st.by_rom_id(2).unwrap(), None);
+    }
+
+    #[test]
+    fn replace_all_is_all_or_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = State::open(&dir.path().join("state.db")).unwrap();
+        st.upsert_all(&[row(1, "A.sfc"), row(2, "B.sfc")]).unwrap();
+        // Row 3 clashes with row 2's path: nothing may change, not even the removal.
+        assert!(st.replace_all(&[1], &[row(3, "B.sfc")]).is_err());
+        assert!(st.by_rom_id(1).unwrap().is_some());
+        st.replace_all(&[1], &[row(3, "C.sfc")]).unwrap();
+        assert!(st.by_rom_id(1).unwrap().is_none());
+        assert!(st.by_rom_id(3).unwrap().is_some());
     }
 }

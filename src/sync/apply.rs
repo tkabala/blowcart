@@ -23,8 +23,8 @@ pub struct Summary {
     pub removed: usize,
     pub orphaned: usize,
     pub skipped: BTreeMap<SkipReason, usize>,
-    /// Problems that didn't stop the sync (a cover download, a gamelist that
-    /// doesn't parse).
+    /// Problems that didn't stop the sync: a cover download, a gamelist that
+    /// doesn't parse, a skipped name, a system that failed.
     pub warnings: Vec<String>,
 }
 
@@ -57,21 +57,37 @@ pub fn apply(
     let mut by_system: BTreeMap<&str, Vec<&Action>> = BTreeMap::new();
     for action in actions {
         let system = match action {
-            Action::Skip { reason, .. } => {
+            Action::Skip { reason, path, .. } => {
                 *summary.skipped.entry(*reason).or_default() += 1;
+                match reason {
+                    SkipReason::MultiFile => {}
+                    SkipReason::NameCollision => summary.warnings.push(format!(
+                        "{path}: skipped, another RomM game has the same file name"
+                    )),
+                    SkipReason::BadName => summary
+                        .warnings
+                        .push(format!("{path:?}: skipped, not a plain file name")),
+                }
                 continue;
             }
             Action::CreatePlaceholder { game }
             | Action::LinkLocal { game }
             | Action::UpdateMeta { game, .. }
             | Action::Relink { game, .. } => game.system.as_str(),
-            Action::RemoveManaged { row } | Action::MarkOrphaned { row } => row.system.as_str(),
+            Action::Vacate { row }
+            | Action::RemoveManaged { row }
+            | Action::MarkOrphaned { row } => row.system.as_str(),
         };
         by_system.entry(system).or_default().push(action);
     }
+    // One system failing (a disk error, a clash in state) must not stop the
+    // others: it's reported and retried on the next run.
     for (system, actions) in by_system {
-        apply_system(system, &actions, paths, state, romm, &mut summary)
-            .with_context(|| format!("syncing {system}"))?;
+        if let Err(e) = apply_system(system, &actions, paths, state, romm, &mut summary) {
+            summary
+                .warnings
+                .push(format!("{system}: not synced: {e:#}"));
+        }
     }
     Ok(summary)
 }
@@ -110,11 +126,14 @@ fn apply_system(
 
     // Removals first, so a path freed in this run can be reused by a create.
     for action in actions {
-        if let Action::RemoveManaged { row } = action {
-            if row.status != Status::LinkedLocal {
-                remove_placeholder(&dir.join(&row.rel_path))?;
-                removals.push(row.rel_path.clone());
-            }
+        let (Action::RemoveManaged { row } | Action::Vacate { row }) = action else {
+            continue;
+        };
+        // A linked game's file and entry are the user's: state only.
+        if row.status != Status::LinkedLocal && remove_placeholder(&dir.join(&row.rel_path))? {
+            removals.push(row.rel_path.clone());
+        }
+        if let Action::RemoveManaged { .. } = action {
             gone.push(row.rom_id);
             summary.removed += 1;
         }
@@ -122,7 +141,7 @@ fn apply_system(
 
     for action in actions {
         match action {
-            Action::RemoveManaged { .. } | Action::Skip { .. } => {}
+            Action::RemoveManaged { .. } | Action::Vacate { .. } | Action::Skip { .. } => {}
             Action::CreatePlaceholder { game } => {
                 let rel = &game.rom.fs_name;
                 if write_placeholder(&dir.join(rel), &game.rom)? {
@@ -152,9 +171,9 @@ fn apply_system(
                 if row.status == Status::Remote {
                     let target = &game.rom.fs_name;
                     if write_placeholder(&dir.join(target), &game.rom)? {
-                        if *target != row.rel_path {
+                        if *target != row.rel_path && remove_placeholder(&dir.join(&row.rel_path))?
+                        {
                             // Renamed in RomM: move the placeholder and entry.
-                            remove_placeholder(&dir.join(&row.rel_path))?;
                             removals.push(row.rel_path.clone());
                         }
                         updated.rel_path = target.clone();
@@ -183,10 +202,7 @@ fn apply_system(
         }
     }
 
-    for id in &gone {
-        state.remove(*id)?;
-    }
-    state.upsert_all(&rows)?;
+    state.replace_all(&gone, &rows)?;
 
     if !upserts.is_empty() || !removals.is_empty() {
         let xml = gamelist::merge(existing.as_deref(), &upserts, &removals)?;
@@ -219,12 +235,14 @@ fn write_placeholder(path: &Path, rom: &Rom) -> Result<bool> {
     }
 }
 
-/// Deletes `path` only if it is one of our placeholders.
-fn remove_placeholder(path: &Path) -> Result<()> {
+/// Deletes `path` only if it is one of our placeholders. `Ok(false)` means
+/// a real file is there now (the user's): leave it and its gamelist entry.
+fn remove_placeholder(path: &Path) -> Result<bool> {
     if placeholder::is_placeholder(path) {
         fs::remove_file(path).with_context(|| format!("removing {}", path.display()))?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(!path.exists())
 }
 
 fn new_row(game: &RemoteGame, status: Status) -> GameRow {

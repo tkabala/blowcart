@@ -6,7 +6,9 @@ use blowcart::config::{BaseUrl, EsdeOverrides};
 use blowcart::esde::paths::discover;
 use blowcart::romm::{Rom, Romm};
 use blowcart::state::{GameRow, State, Status};
-use blowcart::sync::{Action, FileKind, Fs, RealFs, RemoteGame, SkipReason, apply, plan};
+use blowcart::sync::{
+    Action, FileKind, Fs, RealFs, RemoteGame, SkipReason, apply, plan, removal_guard,
+};
 
 // ---- plan ----------------------------------------------------------------
 
@@ -100,10 +102,12 @@ fn multi_skipped() {
         [
             Action::Skip {
                 rom_id: 1,
+                path: "snes/Multi".into(),
                 reason: SkipReason::MultiFile
             },
             Action::Skip {
                 rom_id: 2,
+                path: "snes/Nested".into(),
                 reason: SkipReason::MultiFile
             },
         ]
@@ -125,6 +129,7 @@ fn name_collision_second_skipped() {
             },
             Action::Skip {
                 rom_id: 2,
+                path: "snes/A.sfc".into(),
                 reason: SkipReason::NameCollision
             },
         ]
@@ -200,6 +205,219 @@ fn interrupted_run_recreates() {
     );
 }
 
+fn in_system(mut g: RemoteGame, system: &str) -> RemoteGame {
+    g.system = system.into();
+    g
+}
+
+fn skip(id: u64, path: &str, reason: SkipReason) -> Action {
+    Action::Skip {
+        rom_id: id,
+        path: path.into(),
+        reason,
+    }
+}
+
+#[test]
+fn system_change_moves_placeholder() {
+    // The platform now maps to another ES-DE system.
+    let r = row(1, "A.md", Status::Remote);
+    let fs = FakeFs::default().with("A.md", FileKind::Placeholder(1));
+    let g = in_system(game(1, "A.md"), "megadrive");
+    let a = plan(std::slice::from_ref(&g), std::slice::from_ref(&r), &fs);
+    assert_eq!(
+        a,
+        [
+            Action::Vacate { row: r },
+            Action::CreatePlaceholder { game: g }
+        ]
+    );
+}
+
+#[test]
+fn system_change_of_linked_game_links_in_new_system() {
+    let r = row(1, "A.md", Status::LinkedLocal);
+    let mut fs = FakeFs::default().with("A.md", FileKind::Real);
+    fs.0.insert(("megadrive".into(), "A.md".into()), FileKind::Real);
+    let g = in_system(game(1, "A.md"), "megadrive");
+    let a = plan(std::slice::from_ref(&g), std::slice::from_ref(&r), &fs);
+    assert_eq!(
+        a,
+        [Action::Vacate { row: r }, Action::LinkLocal { game: g }]
+    );
+}
+
+#[test]
+fn system_change_keeps_downloaded_game_where_its_file_is() {
+    let r = row(1, "A.md", Status::Local);
+    let fs = FakeFs::default().with("A.md", FileKind::Real);
+    let a = plan(
+        &[in_system(game(1, "A.md"), "megadrive")],
+        std::slice::from_ref(&r),
+        &fs,
+    );
+    assert_eq!(
+        a,
+        [Action::UpdateMeta {
+            game: game(1, "A.md"),
+            row: r
+        }]
+    );
+}
+
+#[test]
+fn known_game_keeps_its_path_whatever_the_order() {
+    for status in [Status::Local, Status::Remote] {
+        let r = row(1, "A.sfc", status);
+        let fs = FakeFs::default().with(
+            "A.sfc",
+            match status {
+                Status::Local => FileKind::Real,
+                _ => FileKind::Placeholder(1),
+            },
+        );
+        // A new game with the same name comes first in RomM's list.
+        let a = plan(
+            &[game(2, "A.sfc"), game(1, "A.sfc")],
+            std::slice::from_ref(&r),
+            &fs,
+        );
+        assert_eq!(
+            a,
+            [
+                Action::UpdateMeta {
+                    game: game(1, "A.sfc"),
+                    row: r
+                },
+                skip(2, "snes/A.sfc", SkipReason::NameCollision),
+            ],
+            "{status:?}"
+        );
+    }
+}
+
+#[test]
+fn rename_onto_a_taken_path_is_skipped_and_kept() {
+    // RomM renamed game 1 to the name game 2 still holds.
+    let r1 = row(1, "A.sfc", Status::Remote);
+    let r2 = row(2, "B.sfc", Status::Remote);
+    let fs = FakeFs::default()
+        .with("A.sfc", FileKind::Placeholder(1))
+        .with("B.sfc", FileKind::Placeholder(2));
+    let a = plan(
+        &[game(1, "B.sfc"), game(2, "B.sfc")],
+        &[r1, r2.clone()],
+        &fs,
+    );
+    assert_eq!(
+        a,
+        [
+            skip(1, "snes/B.sfc", SkipReason::NameCollision),
+            Action::UpdateMeta {
+                game: game(2, "B.sfc"),
+                row: r2
+            },
+        ]
+    );
+}
+
+#[test]
+fn unsafe_names_are_skipped() {
+    let names = [
+        "../x.sfc",
+        "sub/x.sfc",
+        "/x.sfc",
+        "",
+        ".",
+        "..",
+        "x/",
+        "a\0b",
+    ];
+    let remote: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| game(i as u64 + 1, n))
+        .collect();
+    let a = plan(&remote, &[], &FakeFs::default());
+    assert_eq!(a.len(), names.len());
+    for action in &a {
+        assert!(
+            matches!(
+                action,
+                Action::Skip {
+                    reason: SkipReason::BadName,
+                    ..
+                }
+            ),
+            "{action:?}"
+        );
+    }
+}
+
+#[test]
+fn linked_game_whose_file_is_gone_becomes_a_placeholder() {
+    let r = row(1, "A.sfc", Status::LinkedLocal);
+    let a = plan(&[game(1, "A.sfc")], &[r], &FakeFs::default());
+    assert_eq!(
+        a,
+        [Action::CreatePlaceholder {
+            game: game(1, "A.sfc")
+        }]
+    );
+}
+
+fn rows(system: &str, n: u64, first_id: u64) -> Vec<GameRow> {
+    (0..n)
+        .map(|i| GameRow {
+            system: system.into(),
+            ..row(first_id + i, &format!("G{i}.sfc"), Status::Remote)
+        })
+        .collect()
+}
+
+#[test]
+fn removal_guard_stops_mass_removal() {
+    // 30 snes + 30 gb games; RomM returns nothing.
+    let mut state = rows("snes", 30, 1);
+    state.extend(rows("gb", 30, 100));
+    let a = plan(&[], &state, &FakeFs::default());
+    let msg = removal_guard(&a, &state).expect("should refuse");
+    assert!(msg.contains("60 of 60"), "{msg}");
+}
+
+#[test]
+fn removal_guard_stops_a_whole_system_vanishing() {
+    // gb (30) vanishes while 300 snes games stay: under half overall.
+    let mut state = rows("snes", 300, 1);
+    state.extend(rows("gb", 30, 1000));
+    let remote: Vec<RemoteGame> = state[..300]
+        .iter()
+        .map(|r| game(r.rom_id, &r.rel_path))
+        .collect();
+    let a = plan(&remote, &state, &FakeFs::default());
+    let msg = removal_guard(&a, &state).expect("should refuse");
+    assert!(msg.contains("all 30 games in gb"), "{msg}");
+}
+
+#[test]
+fn removal_guard_allows_normal_churn() {
+    let state = rows("snes", 30, 1);
+    // Five games gone, a small library emptied: both fine.
+    let remote: Vec<RemoteGame> = state[..25]
+        .iter()
+        .map(|r| game(r.rom_id, &r.rel_path))
+        .collect();
+    assert_eq!(
+        removal_guard(&plan(&remote, &state, &FakeFs::default()), &state),
+        None
+    );
+    let small = rows("gb", 5, 100);
+    assert_eq!(
+        removal_guard(&plan(&[], &small, &FakeFs::default()), &small),
+        None
+    );
+}
+
 // ---- apply, end to end ---------------------------------------------------
 
 /// Every file under `dir` (following symlinks) with its contents.
@@ -260,24 +478,35 @@ fn env() -> Env {
     }
 }
 
-fn sync_once(e: &Env) -> blowcart::sync::Summary {
-    let paths = discover(e.home.path(), &EsdeOverrides::default()).unwrap();
-    let romm = Romm::new(BaseUrl::parse(&e.server.url()).unwrap(), Some("t".into()))
+fn romm(e: &Env) -> Romm {
+    Romm::new(BaseUrl::parse(&e.server.url()).unwrap(), Some("t".into()))
         .unwrap()
-        .with_page_size(2);
-    let remote: Vec<RemoteGame> = romm
+        .with_page_size(2)
+}
+
+/// The fixture's games, as if their platform mapped to `system`.
+fn remote_as(e: &Env, system: &str) -> Vec<RemoteGame> {
+    romm(e)
         .roms(2)
         .unwrap()
         .into_iter()
         .map(|rom| RemoteGame {
             rom,
-            system: "snes".into(),
+            system: system.into(),
         })
-        .collect();
+        .collect()
+}
+
+fn sync_with(e: &Env, remote: &[RemoteGame]) -> blowcart::sync::Summary {
+    let paths = discover(e.home.path(), &EsdeOverrides::default()).unwrap();
     let mut state = State::open(&e.home.path().join("state.db")).unwrap();
     let rows = state.all().unwrap();
-    let actions = plan(&remote, &rows, &RealFs { paths: &paths });
-    apply(&actions, &paths, &mut state, &romm).unwrap()
+    let actions = plan(remote, &rows, &RealFs { paths: &paths });
+    apply(&actions, &paths, &mut state, &romm(e)).unwrap()
+}
+
+fn sync_once(e: &Env) -> blowcart::sync::Summary {
+    sync_with(e, &remote_as(e, "snes"))
 }
 
 #[test]
@@ -412,4 +641,105 @@ fn changed_game_counts_as_updated() {
     assert_eq!(second.updated, 1);
     let state = State::open(&e.home.path().join("state.db")).unwrap();
     assert_eq!(state.by_rom_id(101).unwrap().unwrap().size, 4194304);
+}
+
+#[test]
+fn system_change_moves_game_end_to_end() {
+    let e = env();
+    sync_once(&e);
+    let moved = remote_as(&e, "sfc");
+    let s = sync_with(&e, &moved);
+    assert!(s.warnings.is_empty(), "{:?}", s.warnings);
+
+    let h = e.home.path();
+    assert!(
+        !h.join("Emulation/roms/snes/Chrono Trigger (USA).sfc")
+            .exists()
+    );
+    assert!(blowcart::placeholder::is_placeholder(
+        &h.join("Emulation/roms/sfc/Chrono Trigger (USA).sfc")
+    ));
+    let old_gl = fs::read_to_string(h.join("ES-DE/gamelists/snes/gamelist.xml")).unwrap();
+    assert!(!old_gl.contains("Chrono Trigger"), "{old_gl}");
+    let new_gl = fs::read_to_string(h.join("ES-DE/gamelists/sfc/gamelist.xml")).unwrap();
+    assert!(
+        new_gl.contains("<path>./Chrono Trigger (USA).sfc</path>"),
+        "{new_gl}"
+    );
+    let state = State::open(&h.join("state.db")).unwrap();
+    assert_eq!(state.by_rom_id(101).unwrap().unwrap().system, "sfc");
+    drop(state);
+
+    let again = sync_with(&e, &moved);
+    assert_eq!(
+        (again.created, again.linked, again.updated, again.removed),
+        (0, 0, 0, 0)
+    );
+}
+
+#[test]
+fn a_failing_system_does_not_stop_the_others() {
+    let e = env();
+    // Something that isn't a directory where "aaa"'s ROM folder should go.
+    fs::write(e.home.path().join("Emulation/roms/aaa"), b"x").unwrap();
+    let mut remote: Vec<RemoteGame> = remote_as(&e, "aaa")
+        .into_iter()
+        .map(|mut g| {
+            g.rom.id += 1000;
+            g
+        })
+        .collect();
+    remote.extend(remote_as(&e, "snes"));
+
+    let s = sync_with(&e, &remote);
+
+    assert_eq!(s.created, 2, "{s:?}");
+    assert!(
+        s.warnings.iter().any(|w| w.starts_with("aaa: not synced")),
+        "{:?}",
+        s.warnings
+    );
+    assert!(
+        e.home
+            .path()
+            .join("Emulation/roms/snes/Chrono Trigger (USA).sfc")
+            .exists()
+    );
+}
+
+#[test]
+fn removed_game_keeps_entry_when_the_user_replaced_the_placeholder() {
+    let e = env();
+    sync_once(&e);
+    let h = e.home.path();
+    let rom = h.join("Emulation/roms/snes/Chrono Trigger (USA).sfc");
+    fs::write(&rom, b"my own dump").unwrap();
+
+    let s = sync_with(&e, &[]);
+
+    assert_eq!(s.removed, 2);
+    assert_eq!(fs::read(&rom).unwrap(), b"my own dump");
+    let gl = fs::read_to_string(h.join("ES-DE/gamelists/snes/gamelist.xml")).unwrap();
+    assert!(
+        gl.contains("<path>./Chrono Trigger (USA).sfc</path>"),
+        "{gl}"
+    );
+    assert!(!gl.contains("Pokémon"), "{gl}");
+}
+
+#[test]
+fn name_collision_is_warned_by_name() {
+    let e = env();
+    let mut remote = remote_as(&e, "snes");
+    let mut twin = remote[0].clone();
+    twin.rom.id = 999;
+    remote.push(twin);
+    let s = sync_with(&e, &remote);
+    assert!(
+        s.warnings
+            .iter()
+            .any(|w| w.contains("snes/Chrono Trigger (USA).sfc") && w.contains("same file name")),
+        "{:?}",
+        s.warnings
+    );
 }

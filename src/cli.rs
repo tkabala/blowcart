@@ -43,6 +43,9 @@ enum Command {
         /// Show what would change without writing anything.
         #[arg(long)]
         dry_run: bool,
+        /// Remove games even when it looks like RomM lost most of the library.
+        #[arg(long)]
+        allow_mass_removal: bool,
     },
     /// Show the games we manage, by status, and the platforms we can't map.
     Status,
@@ -52,7 +55,10 @@ pub fn run() -> i32 {
     let cli = Cli::parse();
     let result = match cli.command {
         Command::Login { url, code } => login(&url, &code).map(|()| 0),
-        Command::Sync { dry_run } => sync_cmd(dry_run),
+        Command::Sync {
+            dry_run,
+            allow_mass_removal,
+        } => sync_cmd(dry_run, allow_mass_removal),
         Command::Status => status().map(|()| 0),
     };
     match result {
@@ -82,12 +88,15 @@ fn login(url: &str, code: &str) -> Result<()> {
     let base = BaseUrl::parse(url).context("--url")?;
     let token = Romm::new(base.clone(), None)?.exchange_pair_code(code)?;
     let path = config_path();
-    let cfg = match config::load(&path) {
-        Ok(mut cfg) => {
+    // Only a missing config starts fresh: one we can't read or parse holds
+    // the user's settings, so stop rather than overwrite it.
+    let cfg = match path.exists() {
+        true => {
+            let mut cfg = config::load(&path)?;
             cfg.romm.url = base;
             cfg
         }
-        Err(_) => Config {
+        false => Config {
             romm: RommConfig { url: base },
             esde: EsdeOverrides::default(),
             sync: SyncConfig::default(),
@@ -137,7 +146,7 @@ fn map_platforms(
     (mapped, unmapped)
 }
 
-fn sync_cmd(dry_run: bool) -> Result<i32> {
+fn sync_cmd(dry_run: bool, allow_mass_removal: bool) -> Result<i32> {
     let (cfg, romm) = connect()?;
     if !dry_run && running::esde_running() {
         println!("deferred: ES-DE is running");
@@ -164,11 +173,22 @@ fn sync_cmd(dry_run: bool) -> Result<i32> {
         };
         let actions = sync::plan(&remote, &rows, &RealFs { paths: &paths });
         println!("dry run, nothing written");
+        if let Some(why) = sync::removal_guard(&actions, &rows).filter(|_| !allow_mass_removal) {
+            println!("a real sync would stop here: {why}");
+        }
         count(&actions)
     } else {
         let mut state = State::open(&state_path())?;
         let rows = state.all()?;
         let actions = sync::plan(&remote, &rows, &RealFs { paths: &paths });
+        if let Some(why) = sync::removal_guard(&actions, &rows).filter(|_| !allow_mass_removal) {
+            eprintln!(
+                "error: {why}, which looks like RomM returned an incomplete library; \
+                 nothing was changed. If those games really are gone (or you narrowed \
+                 sync.platforms), run '{APP} sync --allow-mass-removal'."
+            );
+            return Ok(1);
+        }
         sync::apply(&actions, &paths, &mut state, &romm)?
     };
 
@@ -192,7 +212,12 @@ fn count(actions: &[Action]) -> Summary {
         match a {
             Action::CreatePlaceholder { .. } => s.created += 1,
             Action::LinkLocal { .. } => s.linked += 1,
-            Action::UpdateMeta { .. } | Action::Relink { .. } => s.updated += 1,
+            Action::UpdateMeta { .. } | Action::Relink { .. } => {
+                if a.changes_known_game() {
+                    s.updated += 1
+                }
+            }
+            Action::Vacate { .. } => {}
             Action::RemoveManaged { .. } => s.removed += 1,
             Action::MarkOrphaned { .. } => s.orphaned += 1,
             Action::Skip { reason, .. } => *s.skipped.entry(*reason).or_default() += 1,
@@ -210,7 +235,7 @@ fn print_summary(s: &Summary) {
         let why = match reason {
             SkipReason::MultiFile => "multi-file, M3",
             SkipReason::NameCollision => "name collision",
-            SkipReason::Unmapped => "unmapped",
+            SkipReason::BadName => "bad file name",
         };
         println!("skipped ({why}): {n}");
     }

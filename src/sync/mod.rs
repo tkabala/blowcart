@@ -5,4 +5,4 @@ mod apply;
 mod plan;
 
 pub use apply::{RealFs, Summary, apply};
-pub use plan::{Action, FileKind, Fs, RemoteGame, SkipReason, plan};
+pub use plan::{Action, FileKind, Fs, RemoteGame, SkipReason, plan, removal_guard, safe_name};

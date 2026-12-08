@@ -120,6 +120,9 @@ A built-in table from RomM platform slug (`fs_slug`) to ES-DE system name (for e
    - **New** and a real local file with that name already exists: mark it `linked-local` and leave the file and its entry untouched.
    - **Changed** (name, files or hash): update the placeholder or entry. A downloaded game whose hash changed is marked as having an update available; it isn't re-downloaded automatically.
    - **Gone from RomM**: remove the placeholder and our entry. Downloaded files are kept and the game is marked `orphaned`.
+   - **Moved to another ES-DE system** (a mapping change): the placeholder and our entry move to the new system. A downloaded game stays where its file is.
+   - A path we already manage is never given to a different game. A game whose file name isn't a plain name (`/`, `..`, NUL) is skipped with a warning, as is the second of two games with the same name.
+   - **Guard:** if more than half of all known games, or every game of a system (20 or more), would be removed, nothing is changed and `sync` exits non-zero. A broken or partial RomM answer must not wipe the library, along with its ES-DE favorites and play counts. `sync --allow-mass-removal` goes ahead when the removals are real (for example, after narrowing `sync.platforms`).
 4. `gamelist.xml` merge: only touch `<game>` entries whose path is in `state`. Keep every field ES-DE manages itself (`playcount`, `lastplayed`, `favorite`, `hidden`, `kidgame`, `rating` once set). Write to a temporary file, then rename it into place.
 5. Run the `doctor` wrapper check and re-add it if needed.
 

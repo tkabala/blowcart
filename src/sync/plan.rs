@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path};
 
 use crate::romm::Rom;
 use crate::state::{GameRow, Status};
@@ -27,6 +28,12 @@ pub enum Action {
         game: RemoteGame,
         row: GameRow,
     },
+    /// The game moved to another ES-DE system: remove our placeholder and
+    /// entry from the old one. The state row is left for the action in the
+    /// new system, which replaces it (same `rom_id`).
+    Vacate {
+        row: GameRow,
+    },
     RemoveManaged {
         row: GameRow,
     },
@@ -35,15 +42,35 @@ pub enum Action {
     },
     Skip {
         rom_id: u64,
+        /// `system/fs_name`, for the warning.
+        path: String,
         reason: SkipReason,
     },
+}
+
+impl Action {
+    /// Whether carrying this out changes what we know about a game already
+    /// in `state` (what `Summary::updated` counts). Disk-dependent cases
+    /// (a placeholder replaced by the user's file) are only known to `apply`.
+    pub fn changes_known_game(&self) -> bool {
+        match self {
+            Action::Relink { .. } => true,
+            Action::UpdateMeta { game, row } => {
+                row.sha1 != game.rom.sha1_hash
+                    || row.size != game.rom.fs_size_bytes
+                    || (row.status == Status::Remote && row.rel_path != game.rom.fs_name)
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SkipReason {
     MultiFile,
     NameCollision,
-    Unmapped,
+    /// RomM's file name isn't a single plain path component.
+    BadName,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,68 +84,131 @@ pub trait Fs {
     fn kind(&self, system: &str, rel: &str) -> FileKind;
 }
 
-/// Decides what to do for each remote game (in input order), then for each
-/// state row no remote game claimed.
+/// A file name we can safely put in a system directory: one normal path
+/// component, no separators, no NUL.
+pub fn safe_name(name: &str) -> bool {
+    if name.is_empty() || name.contains(['/', '\0']) {
+        return false;
+    }
+    let mut parts = Path::new(name).components();
+    matches!(
+        (parts.next(), parts.next()),
+        (Some(Component::Normal(_)), None)
+    )
+}
+
+/// Decides what to do for each remote game, then for each state row no
+/// remote game claimed.
 ///
-/// 1. Multi-file (or a folder holding one file) → skip until M3.
-/// 2. `(system, fs_name)` already taken in this run → skip (name collision).
-/// 3. Known `rom_id` → update.
-/// 4. A row at the same path under another id that RomM no longer has → relink
-///    (RomM re-added the game under a new id).
+/// 1. Multi-file (or a folder holding one file) → skip until M3. A file name
+///    that isn't a plain name → skip.
+/// 2. Every state row owns its current path. Games we already know are planned
+///    first, so a path already ours never goes to a newcomer, whatever order
+///    RomM lists games in.
+/// 3. Known `rom_id`:
+///    - downloaded (local, downloading, orphaned) → update in place, in the
+///      row's system: the file stays where it is;
+///    - the ES-DE system changed → vacate the old system, then create or
+///      link in the new one;
+///    - linked to the user's file and that file is gone → placeholder again;
+///    - otherwise → update (a rename moves the placeholder).
+///
+///    A target path owned by another game → skip, and keep the row as is.
+/// 4. New game on a path owned by a row whose game RomM no longer has →
+///    relink (RomM re-added the game under a new id). Owned by a game RomM
+///    still has, or by a newcomer earlier in the list → skip.
 /// 5. Otherwise by what's on disk: a real file → link; nothing, or a
 ///    placeholder with no row (an interrupted run) → create.
 pub fn plan(remote: &[RemoteGame], state: &[GameRow], fs: &dyn Fs) -> Vec<Action> {
     let by_id: HashMap<u64, &GameRow> = state.iter().map(|r| (r.rom_id, r)).collect();
-    let by_path: HashMap<(&str, &str), &GameRow> = state
-        .iter()
-        .map(|r| ((r.system.as_str(), r.rel_path.as_str()), r))
-        .collect();
     let remote_ids: HashSet<u64> = remote.iter().map(|g| g.rom.id).collect();
+    // Path → the rom_id that owns it in this run.
+    let mut owner: HashMap<(String, String), u64> = state
+        .iter()
+        .map(|r| ((r.system.clone(), r.rel_path.clone()), r.rom_id))
+        .collect();
 
     let mut actions = Vec::new();
-    let mut claimed: HashSet<(&str, &str)> = HashSet::new();
     let mut kept: HashSet<u64> = HashSet::new();
+    let mut new_games = Vec::new();
+
+    let skip = |game: &RemoteGame, reason| Action::Skip {
+        rom_id: game.rom.id,
+        path: format!("{}/{}", game.system, game.rom.fs_name),
+        reason,
+    };
 
     for game in remote {
         let rom = &game.rom;
-        let skip = |reason| Action::Skip {
-            rom_id: rom.id,
-            reason,
-        };
         if rom.has_multiple_files || rom.has_nested_single_file {
-            actions.push(skip(SkipReason::MultiFile));
+            actions.push(skip(game, SkipReason::MultiFile));
             continue;
         }
-        let key = (game.system.as_str(), rom.fs_name.as_str());
-        if !claimed.insert(key) {
-            actions.push(skip(SkipReason::NameCollision));
+        if !safe_name(&rom.fs_name) {
+            actions.push(skip(game, SkipReason::BadName));
             continue;
         }
-        if let Some(row) = by_id.get(&rom.id) {
-            kept.insert(rom.id);
+        let Some(row) = by_id.get(&rom.id) else {
+            new_games.push(game);
+            continue;
+        };
+        kept.insert(rom.id);
+        let row = (*row).clone();
+
+        if matches!(
+            row.status,
+            Status::Local | Status::Downloading | Status::Orphaned
+        ) {
+            let game = RemoteGame {
+                rom: rom.clone(),
+                system: row.system.clone(),
+            };
+            actions.push(Action::UpdateMeta { game, row });
+            continue;
+        }
+
+        let target = (game.system.clone(), rom.fs_name.clone());
+        if owner.get(&target).is_some_and(|id| *id != rom.id) {
+            actions.push(skip(game, SkipReason::NameCollision));
+            continue;
+        }
+        owner.insert(target.clone(), rom.id);
+
+        let moved = row.system != game.system;
+        let link_gone = row.status == Status::LinkedLocal
+            && fs.kind(&row.system, &row.rel_path) != FileKind::Real;
+        if moved || link_gone {
+            if moved {
+                actions.push(Action::Vacate { row });
+            }
+            actions.push(by_disk(game, fs.kind(&target.0, &target.1)));
+        } else {
             actions.push(Action::UpdateMeta {
                 game: game.clone(),
-                row: (*row).clone(),
+                row,
             });
-        } else if let Some(row) = by_path.get(&key) {
-            if remote_ids.contains(&row.rom_id) {
-                // The path belongs to another game RomM still has.
-                actions.push(skip(SkipReason::NameCollision));
-            } else {
-                kept.insert(row.rom_id);
+        }
+    }
+
+    for game in new_games {
+        let rom = &game.rom;
+        let target = (game.system.clone(), rom.fs_name.clone());
+        match owner.get(&target).copied() {
+            None => {
+                owner.insert(target.clone(), rom.id);
+                actions.push(by_disk(game, fs.kind(&target.0, &target.1)));
+            }
+            Some(old_id) if !remote_ids.contains(&old_id) && !kept.contains(&old_id) => {
+                let row = by_id[&old_id];
+                kept.insert(old_id);
+                owner.insert(target, rom.id);
                 actions.push(Action::Relink {
-                    old_id: row.rom_id,
+                    old_id,
                     game: game.clone(),
-                    row: (*row).clone(),
+                    row: row.clone(),
                 });
             }
-        } else {
-            actions.push(match fs.kind(key.0, key.1) {
-                FileKind::Real => Action::LinkLocal { game: game.clone() },
-                FileKind::Missing | FileKind::Placeholder(_) => {
-                    Action::CreatePlaceholder { game: game.clone() }
-                }
-            });
+            Some(_) => actions.push(skip(game, SkipReason::NameCollision)),
         }
     }
 
@@ -132,4 +222,66 @@ pub fn plan(remote: &[RemoteGame], state: &[GameRow], fs: &dyn Fs) -> Vec<Action
         }
     }
     actions
+}
+
+/// Libraries smaller than this, and systems with fewer games, are never
+/// guarded: emptying them is ordinary.
+const GUARD_MIN_GAMES: usize = 20;
+
+/// Why `actions` look like RomM answered with a broken or partial library
+/// rather than real removals: more than half of all known games, or every
+/// game of a system, would go. `None` when the removals look ordinary.
+pub fn removal_guard(actions: &[Action], state: &[GameRow]) -> Option<String> {
+    let mut known: HashMap<&str, usize> = HashMap::new();
+    for row in state {
+        *known.entry(row.system.as_str()).or_default() += 1;
+    }
+    let mut going: HashMap<&str, usize> = HashMap::new();
+    for action in actions {
+        if let Action::RemoveManaged { row } | Action::MarkOrphaned { row } = action {
+            *going.entry(row.system.as_str()).or_default() += 1;
+        }
+    }
+    let total: usize = going.values().sum();
+    if state.len() >= GUARD_MIN_GAMES && total * 2 > state.len() {
+        return Some(format!("{total} of {} games would be removed", state.len()));
+    }
+    let mut emptied: Vec<_> = going
+        .iter()
+        .filter(|(sys, n)| **n >= GUARD_MIN_GAMES && known.get(*sys) == Some(*n))
+        .collect();
+    emptied.sort();
+    let (sys, n) = emptied.first()?;
+    Some(format!("all {n} games in {sys} would be removed"))
+}
+
+/// Create or link a game whose path is free, by what's on disk.
+fn by_disk(game: &RemoteGame, kind: FileKind) -> Action {
+    match kind {
+        FileKind::Real => Action::LinkLocal { game: game.clone() },
+        FileKind::Missing | FileKind::Placeholder(_) => {
+            Action::CreatePlaceholder { game: game.clone() }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_names() {
+        for ok in [
+            "A.sfc",
+            "Pokémon & Friends (Japan).sfc",
+            "..x",
+            "a b",
+            ".hidden",
+        ] {
+            assert!(safe_name(ok), "{ok:?}");
+        }
+        for bad in ["", ".", "..", "../x", "a/b", "/x", "x/", "a\0b"] {
+            assert!(!safe_name(bad), "{bad:?}");
+        }
+    }
 }

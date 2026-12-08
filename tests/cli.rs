@@ -188,6 +188,13 @@ fn sync_creates_then_settles() {
     let o = cmd(&e).arg("sync").output().unwrap();
     assert!(stdout(&o).contains("created: 0"), "{}", stdout(&o));
 
+    let o = cmd(&e).args(["sync", "--dry-run"]).output().unwrap();
+    assert!(
+        stdout(&o).contains("created: 0, linked: 0, updated: 0"),
+        "{}",
+        stdout(&o)
+    );
+
     let o = cmd(&e).arg("status").output().unwrap();
     assert!(o.status.success(), "{}", stderr(&o));
     assert!(stdout(&o).contains("remote: 3"), "{}", stdout(&o));
@@ -200,4 +207,25 @@ fn allow_list_filters_platforms() {
     assert!(o.status.success(), "{}", stderr(&o));
     assert!(stdout(&o).contains("created: 2"), "{}", stdout(&o));
     assert!(!e.home.path().join("Emulation/roms/psx").exists());
+}
+
+#[test]
+fn login_keeps_a_config_it_cannot_parse() {
+    let mut e = env(None);
+    e.server
+        .mock("POST", "/api/client-tokens/exchange")
+        .with_body(include_str!("fixtures/romm/exchange.json"))
+        .create();
+    let dir = e.home.path().join("cfg/blowcart");
+    fs::create_dir_all(&dir).unwrap();
+    let broken = "[romm]\nurl = \"http://x\"\n[platform_map]\npsx = \"psx-custom\"\noops =\n";
+    fs::write(dir.join("config.toml"), broken).unwrap();
+    let url = e.server.url();
+    let o = cmd(&e)
+        .args(["login", "--url", &url, "--code", "ABCD"])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
+    assert!(stderr(&o).contains("config.toml"), "{}", stderr(&o));
+    assert_eq!(fs::read_to_string(dir.join("config.toml")).unwrap(), broken);
 }
