@@ -250,6 +250,7 @@ fn fetch_refuses_when_target_changed() {
     let env = FetchEnv {
         free_space: &free,
         before_rename: &swap,
+        ..FetchEnv::default()
     };
     let mut p = Fake::new();
     let err = fetch_with(
@@ -296,6 +297,7 @@ fn fetch_not_enough_space() {
     let env = FetchEnv {
         free_space: &free,
         before_rename: &nop,
+        ..FetchEnv::default()
     };
     let mut p = Fake::new();
     let err = fetch_with(
@@ -312,4 +314,38 @@ fn fetch_not_enough_space() {
     assert!(msg.contains("164 MB") && msg.contains("50 MB"), "{msg}");
     assert_eq!(status(&e), Status::Remote);
     let _ = env_default();
+}
+
+#[test]
+fn fetch_exdev_rechecks_target_after_copy() {
+    let mut server = mockito::Server::new();
+    mock_ok(&mut server, BODY);
+    let mut e = good();
+    let rom = e.rom.clone();
+    let swap = move || fs::write(&rom, b"user's real rom").unwrap();
+    let exdev = |_: &Path, _: &Path| Err(std::io::Error::from(std::io::ErrorKind::CrossesDevices));
+    let env = FetchEnv {
+        rename: &exdev,
+        after_copy: &swap,
+        ..FetchEnv::default()
+    };
+    let mut p = Fake::new();
+    let err = fetch_with(
+        &e.paths,
+        &mut e.state,
+        &client(&server),
+        &e.rom,
+        &mut p,
+        &env,
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("changed"), "{err:#}");
+    assert_eq!(fs::read(&e.rom).unwrap(), b"user's real rom");
+    assert!(!e.tmp.join("7.part").exists());
+    assert!(
+        !names(e.rom.parent().unwrap())
+            .iter()
+            .any(|n| n.ends_with("-part"))
+    );
+    assert_eq!(status(&e), Status::Remote);
 }

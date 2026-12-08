@@ -73,10 +73,15 @@ impl Rate {
     }
 
     fn line(&mut self, done: u64, total: Option<u64>) -> String {
+        // A retry restarts `done` near 0: take a fresh baseline.
+        if self.first.is_some_and(|f| done < f) {
+            self.first = None;
+            self.start = Instant::now();
+        }
         let first = *self.first.get_or_insert(done);
         let secs = self.start.elapsed().as_secs_f64();
         let speed = if secs > 0.2 {
-            (done - first) as f64 / secs
+            done.saturating_sub(first) as f64 / secs
         } else {
             0.0
         };
@@ -131,7 +136,7 @@ impl ZenityProgress {
         cmd.arg("--progress")
             .arg(format!("--title={APP}"))
             .arg(format!("--text={}", title.replace('&', "&amp;")))
-            .args(["--percentage=0", "--auto-close", "--time-remaining"]);
+            .args(["--percentage=0", "--time-remaining"]);
         Self::spawn_with(cmd)
     }
 
@@ -149,13 +154,20 @@ impl ZenityProgress {
         })
     }
 
+    /// Only a non-zero exit (the user closed the window) or a failed write
+    /// while the child still runs counts as a cancel. A zero exit just stops
+    /// the updates.
     fn send(&mut self, text: &str) -> Flow {
         if self.cancelled {
             return Flow::Cancel;
         }
-        if !matches!(self.child.try_wait(), Ok(None)) {
-            self.cancelled = true;
-            return Flow::Cancel;
+        match self.child.try_wait() {
+            Ok(None) => {}
+            Ok(Some(st)) if st.success() => return Flow::Continue,
+            _ => {
+                self.cancelled = true;
+                return Flow::Cancel;
+            }
         }
         let ok = self
             .child
@@ -163,11 +175,13 @@ impl ZenityProgress {
             .as_mut()
             .is_some_and(|s| s.write_all(text.as_bytes()).and_then(|_| s.flush()).is_ok());
         if ok {
-            Flow::Continue
-        } else {
-            self.cancelled = true;
-            Flow::Cancel
+            return Flow::Continue;
         }
+        if matches!(self.child.try_wait(), Ok(Some(st)) if st.success()) {
+            return Flow::Continue;
+        }
+        self.cancelled = true;
+        Flow::Cancel
     }
 
     fn close(&mut self) {
@@ -184,7 +198,7 @@ impl Progress for ZenityProgress {
 
     fn update(&mut self, done: u64, total: Option<u64>) -> Flow {
         let pct = match total {
-            Some(t) if t > 0 => (done * 100 / t).min(100),
+            Some(t) if t > 0 => (done * 100 / t).min(99),
             _ => 0,
         };
         let line = self.rate.line(done, total);
@@ -219,6 +233,28 @@ mod tests {
             "downloading: 12.0 MB / 48.0 MB (25%), 3.1 MB/s, 0:12 left"
         );
         assert_eq!(format_line(5 * mb, None, 0.0, None), "downloading: 5.0 MB");
+    }
+
+    #[test]
+    fn rate_survives_restart() {
+        let mut r = Rate::new();
+        r.line(50, Some(100));
+        let line = r.line(10, Some(100));
+        assert!(
+            line.starts_with("downloading: 0.0 MB / 0.0 MB (10%)"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn zenity_exit_zero_is_not_cancel() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "read l; exit 0"]);
+        let mut z = ZenityProgress::spawn_with(cmd).unwrap();
+        for _ in 0..20 {
+            assert_eq!(z.update(1, Some(10)), Flow::Continue);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Turns a placeholder into the real game file: download, verify, put in place.
 
 use std::fs::{self, File};
-use std::io::{ErrorKind, Read};
+use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -27,6 +27,10 @@ pub enum Fetched {
 pub struct FetchEnv<'a> {
     pub free_space: &'a dyn Fn(&Path) -> u64,
     pub before_rename: &'a dyn Fn(),
+    /// Moves the part onto the target. The default is `fs::rename`.
+    pub rename: &'a dyn Fn(&Path, &Path) -> io::Result<()>,
+    /// Runs after the cross-device copy, before the final rename.
+    pub after_copy: &'a dyn Fn(),
 }
 
 fn real_free_space(p: &Path) -> u64 {
@@ -38,6 +42,8 @@ impl Default for FetchEnv<'static> {
         FetchEnv {
             free_space: &real_free_space,
             before_rename: &|| {},
+            rename: &|a, b| fs::rename(a, b),
+            after_copy: &|| {},
         }
     }
 }
@@ -144,13 +150,16 @@ fn run(
     }
 
     (env.before_rename)();
-    let still_ours = matches!(placeholder::read(rom_path), Ok(Some(p)) if p.rom_id == ph.rom_id);
-    if !still_ours {
+    if !still_ours(rom_path, ph.rom_id) {
         let _ = fs::remove_file(part);
         bail!("{} changed while downloading", rom_path.display());
     }
-    put_in_place(part, rom_path)?;
+    put_in_place(part, rom_path, ph.rom_id, env)?;
     Ok(Fetched::Ready(rom_path.to_path_buf()))
+}
+
+fn still_ours(rom_path: &Path, rom_id: u64) -> bool {
+    matches!(placeholder::read(rom_path), Ok(Some(p)) if p.rom_id == rom_id)
 }
 
 fn verify(part: &Path, ph: &Placeholder) -> Result<()> {
@@ -181,8 +190,8 @@ fn verify(part: &Path, ph: &Placeholder) -> Result<()> {
     Ok(())
 }
 
-fn put_in_place(part: &Path, dest: &Path) -> Result<()> {
-    match fs::rename(part, dest) {
+fn put_in_place(part: &Path, dest: &Path, rom_id: u64, env: &FetchEnv) -> Result<()> {
+    match (env.rename)(part, dest) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == ErrorKind::CrossesDevices => {
             let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("game");
@@ -190,11 +199,17 @@ fn put_in_place(part: &Path, dest: &Path) -> Result<()> {
             let copied = (|| -> Result<()> {
                 fs::copy(part, &beside)?;
                 File::open(&beside)?.sync_all()?;
+                (env.after_copy)();
+                // The copy can take minutes: a real file may have appeared.
+                if !still_ours(dest, rom_id) {
+                    bail!("{} changed while downloading", dest.display());
+                }
                 fs::rename(&beside, dest)?;
                 Ok(())
             })();
             if let Err(e) = copied {
                 let _ = fs::remove_file(&beside);
+                let _ = fs::remove_file(part);
                 return Err(e).context("moving the download into place");
             }
             let _ = fs::remove_file(part);
