@@ -250,18 +250,26 @@ fn placeholder_through_symlinked_roms_dir_downloads() {
     e.placeholder();
     let alias = e.h().join("sdcard-roms");
     symlink(e.h().join("Emulation/roms"), &alias).unwrap();
+    let given = alias.join("snes/My Game (USA).sfc");
+    let out = e.h().join("out");
     let o = e
         .cmd()
         .arg("launch")
-        .arg(alias.join("snes/My Game (USA).sfc"))
-        .args(["--", "true"])
+        .arg(&given)
+        .arg("--")
+        .args(args_script(&out))
+        .arg(&given)
         .output()
         .unwrap();
     assert_eq!(
         o.status.code(),
-        Some(0),
+        Some(3),
         "{}",
         String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&out).unwrap(),
+        format!("{}|", given.display())
     );
     assert_eq!(fs::read(e.rom()).unwrap(), BODY);
     assert_eq!(e.row_now().status, Status::Local);
@@ -332,4 +340,42 @@ fn help_lists_launch_and_fetch() {
     let o = e.cmd().arg("--help").output().unwrap();
     let out = String::from_utf8_lossy(&o.stdout);
     assert!(out.contains("launch") && out.contains("fetch"), "{out}");
+}
+
+#[test]
+fn awkward_file_name_reaches_command_byte_identical() {
+    let e = Env::new();
+    let rom = e
+        .h()
+        .join("Emulation/roms/snes/Pokémon & Friends #1 100% (Japan)?.sfc");
+    fs::write(&rom, BODY).unwrap();
+    let mut st = State::open(&e.state_path()).unwrap();
+    st.upsert(&GameRow {
+        rom_id: 7,
+        system: "snes".into(),
+        rel_path: "Pokémon & Friends #1 100% (Japan)?.sfc".into(),
+        sha1: None,
+        size: BODY.len() as u64,
+        status: Status::Local,
+        pinned: false,
+        last_played: None,
+    })
+    .unwrap();
+    drop(st);
+    let out = e.h().join("out");
+    let o = e
+        .cmd()
+        .arg("launch")
+        .arg(&rom)
+        .arg("--")
+        .args(args_script(&out))
+        .arg(&rom)
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(3));
+    assert_eq!(
+        fs::read(&out).unwrap(),
+        format!("{}|", rom.display()).into_bytes()
+    );
+    assert!(e.row_now().last_played.is_some());
 }

@@ -142,7 +142,7 @@ pub fn run(rom: &Path, cmd: &[OsString]) -> i32 {
         .unwrap_or_default();
     let mut progress = progress::open(&stem);
     let fetched = prepare(rom, &ph, progress.as_mut());
-    let (mut state, rom_id, ready) = match fetched {
+    let (mut state, rom_id) = match fetched {
         Ok(Some(v)) => v,
         Ok(None) => return 1,
         Err(e) => {
@@ -153,20 +153,7 @@ pub fn run(rom: &Path, cmd: &[OsString]) -> i32 {
     // The zenity window closes on drop; it must be gone before the game starts.
     drop(progress);
 
-    let cmd: Vec<OsString> = if ready != rom {
-        cmd.iter()
-            .map(|a| {
-                if a.as_os_str() == rom.as_os_str() {
-                    ready.clone().into_os_string()
-                } else {
-                    a.clone()
-                }
-            })
-            .collect()
-    } else {
-        cmd.to_vec()
-    };
-    let code = spawn_wait(&cmd);
+    let code = spawn_wait(cmd);
     let _ = state.set_last_played(rom_id, now());
     code
 }
@@ -176,13 +163,13 @@ fn prepare(
     rom: &Path,
     ph: &Placeholder,
     progress: &mut dyn Progress,
-) -> Result<Option<(State, u64, PathBuf)>> {
+) -> Result<Option<(State, u64)>> {
     let (cfg, romm) = connect()?;
     let paths = paths::discover(&home(), &cfg.esde)?;
     let mut state = State::open(&state_path())?;
     let expected = expected_path(&state, &paths, rom, ph)?;
     match fetch::fetch(&paths, &mut state, &romm, &expected, progress)? {
-        Fetched::Ready(p) => Ok(Some((state, ph.rom_id, p))),
+        Fetched::Ready(_) => Ok(Some((state, ph.rom_id))),
         Fetched::Cancelled => Ok(None),
     }
 }
