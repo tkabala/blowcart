@@ -6,9 +6,7 @@
 //! change; ES-DE's own fields (`favorite`, `playcount`, …) and unknown tags
 //! keep their text and order.
 
-use std::io::Write;
 use std::ops::Range;
-use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use quick_xml::escape::{partial_escape, unescape};
@@ -102,19 +100,6 @@ pub fn merge(
     Ok(out)
 }
 
-pub fn write_atomic(path: &Path, xml: &str) -> Result<()> {
-    let dir = path.parent().context("gamelist path has no parent")?;
-    std::fs::create_dir_all(dir)?;
-    let mut tmp = tempfile::Builder::new()
-        .prefix(".gamelist")
-        .tempfile_in(dir)?;
-    tmp.write_all(xml.as_bytes())?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(path)
-        .with_context(|| format!("writing {}", path.display()))?;
-    Ok(())
-}
-
 fn push_item(out: &mut String, raw: &str) {
     out.push('\t');
     out.push_str(raw);
@@ -177,7 +162,8 @@ fn game_path(inner: &str, children: &[Node]) -> Result<Option<String>> {
     Ok(text.strip_prefix("./").map(str::to_string))
 }
 
-/// One top-level node of a fragment: an element (with its name) or a comment.
+/// One top-level node of a fragment: an element (with its name), or a comment,
+/// doctype or processing instruction (no name).
 #[derive(Debug)]
 struct Node {
     name: Option<String>,
@@ -221,7 +207,7 @@ fn nodes(xml: &str) -> Result<Vec<Node>> {
                 raw: before..after,
                 inner: after..after,
             }),
-            Event::Comment(_) if depth == 0 => out.push(Node {
+            Event::Comment(_) | Event::DocType(_) | Event::PI(_) if depth == 0 => out.push(Node {
                 name: None,
                 raw: before..after,
                 inner: after..after,

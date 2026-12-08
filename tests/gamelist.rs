@@ -1,6 +1,7 @@
 use std::fs;
 
-use blowcart::esde::gamelist::{GameMeta, merge, write_atomic};
+use blowcart::esde::gamelist::{GameMeta, merge};
+use blowcart::fsutil::write_atomic;
 
 /// A parsed `<game>`: its children as (tag, unescaped text), in order.
 type Game = Vec<(String, String)>;
@@ -177,11 +178,47 @@ fn atomic_write_leaves_no_temp() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("gamelist.xml");
     fs::write(&path, "old").unwrap();
-    write_atomic(&path, "<gameList/>\n").unwrap();
+    write_atomic(&path, b"<gameList/>\n").unwrap();
     assert_eq!(fs::read_to_string(&path).unwrap(), "<gameList/>\n");
     let names: Vec<_> = fs::read_dir(dir.path())
         .unwrap()
         .map(|e| e.unwrap().file_name())
         .collect();
     assert_eq!(names, ["gamelist.xml"]);
+}
+
+#[test]
+fn keeps_prolog() {
+    let src = "<?xml version=\"1.0\"?>\n<!DOCTYPE gameList>\n<!-- c -->\n<?pi x?>\n<gameList>\n</gameList>\n";
+    let out = merge(Some(src), &[], &[]).unwrap();
+    let pos = |needle: &str| {
+        out.find(needle)
+            .unwrap_or_else(|| panic!("missing {needle}"))
+    };
+    assert!(pos("<!DOCTYPE gameList>") < pos("<!-- c -->"));
+    assert!(pos("<!-- c -->") < pos("<?pi x?>"));
+    assert!(pos("<?pi x?>") < pos("<gameList>"));
+    assert_eq!(out.matches("<?xml").count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn write_through_symlink() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("real")).unwrap();
+    fs::create_dir_all(dir.path().join("sys")).unwrap();
+    fs::write(dir.path().join("real/gamelist.xml"), "old").unwrap();
+    let link = dir.path().join("sys/gamelist.xml");
+    std::os::unix::fs::symlink("../real/gamelist.xml", &link).unwrap();
+    write_atomic(&link, b"new").unwrap();
+    assert!(
+        fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("real/gamelist.xml")).unwrap(),
+        "new"
+    );
 }

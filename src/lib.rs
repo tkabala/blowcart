@@ -3,6 +3,7 @@
 pub mod cli;
 pub mod config;
 pub mod esde;
+pub mod fsutil;
 pub mod placeholder;
 pub mod romm;
 pub mod state;

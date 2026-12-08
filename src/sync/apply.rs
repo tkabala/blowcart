@@ -275,7 +275,7 @@ fn apply_system(
     if !upserts.is_empty() || !removals.is_empty() {
         let xml = gamelist::merge(existing.as_deref(), &upserts, &removals)?;
         if existing.as_deref() != Some(xml.as_str()) {
-            gamelist::write_atomic(&gl_path, &xml)?;
+            crate::fsutil::write_atomic(&gl_path, xml.as_bytes())?;
         }
     }
 
