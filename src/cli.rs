@@ -1,6 +1,7 @@
-//! The `blowcart` command line: `login`, `sync`, `status`.
+//! The `blowcart` command line: `login`, `sync`, `status`, `launch`, `fetch`.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
@@ -49,6 +50,20 @@ enum Command {
     },
     /// Show the games we manage, by status, and the platforms we can't map.
     Status,
+    /// Run a game: download it first if it is still a placeholder.
+    Launch {
+        /// The ROM file ES-DE is starting.
+        rom: PathBuf,
+        /// The emulator command, after `--`.
+        #[arg(last = true, required = true)]
+        cmd: Vec<OsString>,
+    },
+    /// Download games without launching them.
+    Fetch {
+        /// The ROM files to download.
+        #[arg(required = true)]
+        roms: Vec<PathBuf>,
+    },
 }
 
 pub fn run() -> i32 {
@@ -60,6 +75,8 @@ pub fn run() -> i32 {
             allow_mass_removal,
         } => sync_cmd(dry_run, allow_mass_removal),
         Command::Status => status().map(|()| 0),
+        Command::Launch { rom, cmd } => Ok(crate::launch::run(&rom, &cmd)),
+        Command::Fetch { roms } => Ok(crate::launch::fetch_many(&roms)),
     };
     match result {
         Ok(code) => code,
@@ -70,15 +87,15 @@ pub fn run() -> i32 {
     }
 }
 
-fn config_path() -> PathBuf {
+pub(crate) fn config_path() -> PathBuf {
     config::config_dir().join("config.toml")
 }
 
-fn state_path() -> PathBuf {
+pub(crate) fn state_path() -> PathBuf {
     config::data_dir().join("state.db")
 }
 
-fn home() -> PathBuf {
+pub(crate) fn home() -> PathBuf {
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/"))
@@ -114,7 +131,7 @@ fn login(url: &str, code: &str) -> Result<()> {
 }
 
 /// The saved config and a RomM client with the saved token.
-fn connect() -> Result<(Config, Romm)> {
+pub(crate) fn connect() -> Result<(Config, Romm)> {
     let path = config_path();
     if !path.exists() {
         bail!("no config at {}: run '{APP} login' first", path.display());

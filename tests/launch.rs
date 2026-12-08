@@ -1,0 +1,335 @@
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+
+use assert_cmd::Command;
+use blowcart::placeholder::{self, Placeholder};
+use blowcart::state::{GameRow, State, Status};
+use sha1::{Digest, Sha1};
+
+const BODY: &[u8] = b"0123456789abcdefghij";
+
+struct Env {
+    home: tempfile::TempDir,
+}
+
+impl Env {
+    fn new() -> Env {
+        let home = tempfile::tempdir().unwrap();
+        fs::create_dir_all(home.path().join("Emulation/roms/snes")).unwrap();
+        Env { home }
+    }
+    fn h(&self) -> &Path {
+        self.home.path()
+    }
+    fn rom(&self) -> PathBuf {
+        self.h().join("Emulation/roms/snes/My Game (USA).sfc")
+    }
+    fn state_path(&self) -> PathBuf {
+        self.h().join("data/blowcart/state.db")
+    }
+    fn config(&self, url: &str) {
+        let dir = self.h().join("cfg/blowcart");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("config.toml"),
+            format!("[romm]\nurl = \"{url}\"\n"),
+        )
+        .unwrap();
+        fs::write(dir.join("token"), "t0k\n").unwrap();
+    }
+    fn row(&self, status: Status) {
+        let mut st = State::open(&self.state_path()).unwrap();
+        st.upsert(&GameRow {
+            rom_id: 7,
+            system: "snes".into(),
+            rel_path: "My Game (USA).sfc".into(),
+            sha1: Some(sha1_hex(BODY)),
+            size: BODY.len() as u64,
+            status,
+            pinned: false,
+            last_played: None,
+        })
+        .unwrap();
+    }
+    fn placeholder(&self) {
+        placeholder::write(
+            &self.rom(),
+            &Placeholder {
+                rom_id: 7,
+                sha1: Some(sha1_hex(BODY)),
+                size: BODY.len() as u64,
+            },
+        )
+        .unwrap();
+        self.row(Status::Remote);
+    }
+    fn row_now(&self) -> GameRow {
+        State::open(&self.state_path())
+            .unwrap()
+            .by_rom_id(7)
+            .unwrap()
+            .unwrap()
+    }
+    fn cmd(&self) -> Command {
+        let mut c = Command::cargo_bin("blowcart").unwrap();
+        c.env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", self.h())
+            .env("XDG_CONFIG_HOME", self.h().join("cfg"))
+            .env("XDG_DATA_HOME", self.h().join("data"))
+            .env("BLOWCART_HEADLESS", "1");
+        c
+    }
+}
+
+fn sha1_hex(b: &[u8]) -> String {
+    Sha1::digest(b).iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn mock_rom(server: &mut mockito::Server) -> mockito::Mock {
+    server
+        .mock(
+            "GET",
+            mockito::Matcher::Regex("^/api/roms/7/content/".into()),
+        )
+        .match_query(mockito::Matcher::Any)
+        .with_status(200)
+        .with_body(BODY)
+        .create()
+}
+
+/// Runs `sh -c 'printf "%s|" "$@" > out; exit 3' x <args>` after `--`.
+fn args_script(out: &Path) -> Vec<String> {
+    vec![
+        "sh".into(),
+        "-c".into(),
+        format!("printf '%s|' \"$@\" > '{}'; exit 3", out.display()),
+        "x".into(),
+    ]
+}
+
+#[test]
+fn real_file_runs_command_untouched() {
+    let e = Env::new();
+    let rom = e.rom();
+    fs::write(&rom, b"real").unwrap();
+    let out = e.h().join("out");
+    let o = e
+        .cmd()
+        .arg("launch")
+        .arg(&rom)
+        .arg("--")
+        .args(args_script(&out))
+        .arg(&rom)
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(3));
+    assert_eq!(
+        fs::read_to_string(&out).unwrap(),
+        format!("{}|", rom.display())
+    );
+}
+
+#[test]
+fn real_file_with_corrupt_state_still_runs() {
+    let e = Env::new();
+    fs::write(e.rom(), b"real").unwrap();
+    fs::create_dir_all(e.state_path().parent().unwrap()).unwrap();
+    fs::write(
+        e.state_path(),
+        b"this is not sqlite at all, just junk bytes....",
+    )
+    .unwrap();
+    e.config("http://127.0.0.1:1");
+    let o = e
+        .cmd()
+        .arg("launch")
+        .arg(e.rom())
+        .args(["--", "true"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+
+#[test]
+fn placeholder_downloads_then_runs() {
+    let e = Env::new();
+    let mut server = mockito::Server::new();
+    let _m = mock_rom(&mut server);
+    e.config(&server.url());
+    e.placeholder();
+    fs::write(e.h().join("expected"), BODY).unwrap();
+    let o = e
+        .cmd()
+        .arg("launch")
+        .arg(e.rom())
+        .args(["--", "cmp"])
+        .arg(e.rom())
+        .arg(e.h().join("expected"))
+        .output()
+        .unwrap();
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let row = e.row_now();
+    assert_eq!(row.status, Status::Local);
+    assert!(row.last_played.is_some());
+}
+
+#[test]
+fn placeholder_with_romm_down_fails_without_running() {
+    let e = Env::new();
+    e.config("http://127.0.0.1:1");
+    e.placeholder();
+    let before = fs::read(e.rom()).unwrap();
+    let out = e.h().join("out");
+    let o = e
+        .cmd()
+        .arg("launch")
+        .arg(e.rom())
+        .arg("--")
+        .args(args_script(&out))
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    assert!(!out.exists());
+    assert_eq!(fs::read(e.rom()).unwrap(), before);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("can't reach RomM"), "{err}");
+}
+
+#[test]
+fn local_game_records_last_played() {
+    let e = Env::new();
+    fs::write(e.rom(), BODY).unwrap();
+    e.row(Status::Local);
+    let o = e
+        .cmd()
+        .arg("launch")
+        .arg(e.rom())
+        .args(["--", "true"])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0));
+    assert!(e.row_now().last_played.is_some());
+}
+
+#[test]
+fn local_game_through_symlinked_roms_dir_records_last_played() {
+    let e = Env::new();
+    fs::write(e.rom(), BODY).unwrap();
+    e.row(Status::Local);
+    let alias = e.h().join("sdcard-roms");
+    symlink(e.h().join("Emulation/roms"), &alias).unwrap();
+    let o = e
+        .cmd()
+        .arg("launch")
+        .arg(alias.join("snes/My Game (USA).sfc"))
+        .args(["--", "true"])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0));
+    assert!(e.row_now().last_played.is_some());
+}
+
+#[test]
+fn placeholder_through_symlinked_roms_dir_downloads() {
+    let e = Env::new();
+    let mut server = mockito::Server::new();
+    let _m = mock_rom(&mut server);
+    e.config(&server.url());
+    e.placeholder();
+    let alias = e.h().join("sdcard-roms");
+    symlink(e.h().join("Emulation/roms"), &alias).unwrap();
+    let o = e
+        .cmd()
+        .arg("launch")
+        .arg(alias.join("snes/My Game (USA).sfc"))
+        .args(["--", "true"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(fs::read(e.rom()).unwrap(), BODY);
+    assert_eq!(e.row_now().status, Status::Local);
+}
+
+#[test]
+fn placeholder_elsewhere_is_not_a_blowcart_game() {
+    let e = Env::new();
+    e.config("http://127.0.0.1:1");
+    e.placeholder();
+    let other = e.h().join("other.sfc");
+    fs::copy(e.rom(), &other).unwrap();
+    let o = e
+        .cmd()
+        .arg("launch")
+        .arg(&other)
+        .args(["--", "true"])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("not a blowcart game: run sync"), "{err}");
+}
+
+#[test]
+fn signal_death_is_128_plus_signo() {
+    let e = Env::new();
+    fs::write(e.rom(), BODY).unwrap();
+    e.row(Status::Local);
+    let o = e
+        .cmd()
+        .arg("launch")
+        .arg(e.rom())
+        .args(["--", "sh", "-c", "kill -9 $$"])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(137));
+}
+
+#[test]
+fn fetch_command_downloads_only() {
+    let e = Env::new();
+    let mut server = mockito::Server::new();
+    let _m = mock_rom(&mut server);
+    e.config(&server.url());
+    e.placeholder();
+    let o = e.cmd().arg("fetch").arg(e.rom()).output().unwrap();
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(fs::read(e.rom()).unwrap(), BODY);
+    assert!(e.row_now().last_played.is_none());
+}
+
+#[test]
+fn launch_without_command_is_usage_error() {
+    let e = Env::new();
+    let o = e.cmd().arg("launch").arg(e.rom()).output().unwrap();
+    assert_eq!(o.status.code(), Some(2));
+}
+
+#[test]
+fn help_lists_launch_and_fetch() {
+    let e = Env::new();
+    let o = e.cmd().arg("--help").output().unwrap();
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(out.contains("launch") && out.contains("fetch"), "{out}");
+}

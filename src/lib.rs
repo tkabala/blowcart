@@ -5,6 +5,7 @@ pub mod config;
 pub mod esde;
 pub mod fetch;
 pub mod fsutil;
+pub mod launch;
 pub mod placeholder;
 pub mod progress;
 pub mod romm;
