@@ -1,7 +1,7 @@
 # M3: real games: design
 
 - Date: 2026-12-09
-- Status: approved in conversation, awaiting written review
+- Status: approved 2026-12-09; Task 0 device checks passed 2026-12-09 (§8)
 - Parent: [blowcart design](2026-12-05-blowcart-design.md) §11 item 3
 
 ## 1. Goal
@@ -23,7 +23,8 @@ RomM 5.4.1, 6049 games.
   - 100 PSX folders of `.cue`/`.bin`: 76 single-disc (up to 61 audio-track `.bin`s), the rest multi-disc with one `.cue` per disc. None ships an `.m3u`.
   - 1 GameCube folder with two `.rvz` discs.
 - **Other shapes.** No folder-with-one-file games. Every file has its own SHA-1 and size.
-- **API.** The paged `/api/roms` list returns `files: []`. `GET /api/roms/{id}` returns the file list: `file_name`, `full_path`, `file_size_bytes`, `sha1_hash`, `category`, `archive_members`.
+- **API.** The paged `/api/roms` list returns `files: []`. `GET /api/roms/{id}` returns the file list: `id`, `file_name`, `full_path`, `file_size_bytes`, `sha1_hash`, `category`, `archive_members`.
+- **Per-file downloads use the file's id, not the game's.** `GET /api/roms/{file_id}/files/content/{name}` serves the file with that id; `{name}` is only the download name. Passing the game id serves whatever file has that number (checked: game 5624 returned an unrelated Genesis ROM). The endpoint honours `Range` (206 with `Content-Range`).
 
 ## 3. Decisions
 
@@ -75,8 +76,8 @@ ALTER TABLE games ADD COLUMN local_since INTEGER;
 ### 5.1 `m3u-dir`
 
 1. `GET /api/roms/{id}` for the file list. Check free space for the total plus 64 MiB, evicting first if needed (§6). Take the per-game lock.
-2. Download each file to `<roms_dir>/.blowcart/tmp/<id>/<name>.part` from `/api/roms/{id}/files/content/{name}`.
-   - Resume with Range requests, as in M2. If Task 0 shows the endpoint ignores Range, the file restarts from zero.
+2. Download each file to `<roms_dir>/.blowcart/tmp/<id>/<name>.part` from `/api/roms/{file_id}/files/content/{name}` (the file's own id, §2).
+   - Resume with Range requests, as in M2.
    - Check each file's size and SHA-1. A mismatch deletes that `.part` and retries the file once.
    - The progress window shows one bar over the total bytes.
    - A cancel or error keeps the finished `.part` files, so the next launch resumes.
@@ -105,7 +106,7 @@ ALTER TABLE games ADD COLUMN local_since INTEGER;
 
 ### 5.3 `nested`
 
-The M2 single-file path, with the URL `/api/roms/{id}/files/content/{inner name}`.
+The M2 single-file path, with the URL `/api/roms/{file_id}/files/content/{inner name}`.
 
 ## 6. Cache
 
@@ -143,8 +144,8 @@ The gamelist entry is never touched, so favorites and play counts survive.
 ## 7. Launch, recovery and M2 carry-overs
 
 **Path mapping.**
-- ES-DE may pass `<sys>/X.m3u` or `<sys>/X.m3u/X.m3u`; Task 0 records which. Both map to the same row.
-- When the real launch file differs from the path ES-DE passed, every argv entry equal to that path is replaced by the real path. A folder's real path is always `<sys>/X.m3u/X.m3u`.
+- For a folder, ES-DE passes the inner file, `<sys>/X.m3u/X.m3u` (§8). Before the download, `X.m3u` is a placeholder file, so ES-DE passes `<sys>/X.m3u`. Both map to the same row.
+- On the launch that downloads a folder, every argv entry equal to `<sys>/X.m3u` is replaced by `<sys>/X.m3u/X.m3u`. Later launches get the inner path from ES-DE and need no substitution. The same applies to a multi-member `unpack`.
 - The fast path for downloaded games handles folders without a window or a RomM call, and sets `last_played`.
 
 **Manifest.** After a swap, fetch writes `~/.local/share/blowcart/manifests/<id>.json`, listing each file's relative path, size and SHA-1. It lives outside `tmp/`, so sweeps never touch it. Single-file layouts don't need one: the placeholder's SHA-1 covers them.
@@ -172,13 +173,16 @@ This runs in `doctor` and `sync`, and for the launched game in `launch`.
 | One file fails its check twice | Error. The other finished `.part` files are kept for resuming. |
 | The placeholder changed during the download | As in M2: the swap is refused and the staged files are kept |
 
-## 8. Task 0: device checks (before building the layout)
+## 8. Task 0: device checks (done 2026-12-09)
 
-On the Ally, in Game Mode:
-1. A hand-made `psx/Test.m3u/` folder holding `Test.m3u` and a real cue/bin. Does ES-DE list it as one game? What `%ROM%` does the wrapper receive? If ES-DE doesn't list it as one game, switch to the fallback layout (§3) before building anything.
-2. Do Beetle PSX / SwanStation (RetroArch) and DuckStation start a multi-disc game from that `.m3u` and swap discs?
-3. Does Dolphin open a two-disc `.m3u` of `.rvz` files? If not, `gc` counts as a system without `.m3u` support, and that game stays skipped (`NoM3u`).
-4. Does `/api/roms/{id}/files/content/{name}` honour `Range`? Checked with curl against the live server.
+On the Ally, in Game Mode, with two multi-disc games placed by hand in the M3 layout (`psx/Chrono Cross.m3u/`, `gc/Resident Evil 4 (USA).m3u/`, files downloaded by file id and SHA-1 checked):
+
+1. **PASS.** ES-DE lists a `Name.m3u/` folder as one game. The author already kept four PSX games this way (`Crash Bandicoot.m3u/` and others, with play history), and `Dead or Alive.m3u` matches the name M3 gives that RomM game, so sync will link it. ES-DE's log shows the command gets the inner file: `DuckStation.AppImage -batch …/psx/Chrono\ Cross.m3u/Chrono\ Cross.m3u`.
+2. **PASS.** DuckStation (EmuDeck's PSX default) starts Chrono Cross from the `.m3u` and its Change Disc list offers Disc 2. RetroArch cores were not checked.
+3. **PASS.** Dolphin boots Resident Evil 4 from a two-`.rvz` `.m3u`. Disc change was not checked. `gc` counts as a system with `.m3u` support. The `gc` command was already wrapped, and the wrapper passed the real folder game straight through.
+4. **PASS.** `/api/roms/{file_id}/files/content/{name}` honours `Range`. It needs the file id (§2).
+
+Also seen: the `psx` command is not wrapped yet, because M2 only wraps systems that hold blowcart games and every PSX game was skipped. M3's sync wraps it once PSX games are placed.
 
 ## 9. Testing
 
