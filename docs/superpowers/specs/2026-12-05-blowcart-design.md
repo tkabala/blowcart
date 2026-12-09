@@ -104,7 +104,7 @@ sha1=…
 size=4194304
 ```
 
-Detection reads the first 64 bytes and checks the magic line, so it's cheap. Multi-disc and multi-file games get a placeholder `.m3u` (with the same header) when the system supports `.m3u`. Otherwise they use the launch file RomM marks as the main one.
+Detection reads the first 64 bytes and checks the magic line, so it's cheap. Multi-disc and multi-file games get a placeholder `.m3u` (with the same header) when the system supports `.m3u`. Otherwise they are skipped for now (M3 design §4).
 
 **Launch-file selection at sync time.** If RomM's file is an archive and the system's `<extension>` list includes `.zip` or `.7z`, the archive is kept as is. Otherwise the placeholder uses the extension of the extracted launch file, and the archive is unpacked when the game is fetched.
 
@@ -134,7 +134,7 @@ A built-in table from RomM platform slug (`fs_slug`) to ES-DE system name (for e
    - Download into `<roms_dir>/.blowcart/tmp/<id>.part` (with `<id>.lock` beside it), resuming with Range requests. The temp dir is outside every system dir on purpose: ES-DE can be set to show hidden files (`ShowHiddenFiles=true`), and a hidden folder inside a system dir would then be listed as games.
    - Before starting, check free space (size + 64 MiB) and take the per-game lock. A stalled read times out after 60 s.
    - Check size and SHA-1; on a mismatch, retry once from scratch. Then unpack if needed.
-   - Multi-file contents go into `<system>/.esrs/<id>/` (M3). The real `.m3u` points into that folder.
+   - Multi-file games become a folder named like a file, `<system>/<name>.m3u/`, holding the files and the `.m3u` (M3; see [the M3 design](2026-12-09-m3-real-games-design.md)).
    - Re-check that the target is still our placeholder, then rename atomically over it. Update `state` to `local`.
 4. Saves before play: sync negotiation for this game. Download operations run; conflicts open the conflict screen (see §5.3).
 5. Close the UI, replace the placeholder path in `cmd` with the final launch path (needed only when the path changed), run `cmd`, and wait. Record `last_played`.
@@ -196,7 +196,7 @@ egui running full screen through eframe, with gilrs for gamepad input and the ke
 
 ## 10. Verifications still open (do these before the parts that depend on them)
 1. **Resolved (2026-12-08).** The progress window is shown on top in Game Mode (see §7).
-2. **Resolved (M2).** Whether ES-DE ignores games inside hidden folders: avoided. The author's ES-DE has `ShowHiddenFiles=true`, so the download temp dir lives at `<roms_dir>/.blowcart/tmp/`, outside every system dir. (`.esrs/<id>/` for M3 multi-file games still needs this check.)
+2. **Resolved (M2).** Whether ES-DE ignores games inside hidden folders: avoided. The author's ES-DE has `ShowHiddenFiles=true`, so the download temp dir lives at `<roms_dir>/.blowcart/tmp/`, outside every system dir. (M3 avoids hidden folders too: multi-file games use a folder named like a file; see the M3 design §8.)
 3. On a device: what authentication RomM's RetroArch WebDAV endpoint accepts (client token or basic auth), and the RetroArch config keys.
 4. Against 5.4.1: exact request and response schemas (record `openapi.json`).
 5. **Resolved (M2).** `--appimage-extract usr/share/es-de/resources/systems/linux/es_systems.xml` extracts only that file in about 14 ms; no mount or squashfs reading needed.
@@ -204,7 +204,7 @@ egui running full screen through eframe, with gilrs for gamepad input and the ke
 ## 11. Delivery order (milestones)
 1. **M1: library in ES-DE.** `config`, `romm` (auth, platforms, ROMs), `state`, `placeholder`, `esde` (paths, mapping, gamelist merge, media), and `sync`.
 2. **M2: play.** The wrapper in `custom_systems`, `launch` with an interim zenity progress window (stderr when there is no display or zenity; egui replaces it in M4), `fetch` for single files, and `doctor`.
-3. **M3: real games.** Archives, multi-disc and multi-file games, and the `cache` module.
+3. **M3: real games.** Archives (zip), multi-disc and multi-file games, and the `cache` module. Design: [2026-12-09-m3-real-games-design.md](2026-12-09-m3-real-games-design.md).
 4. **M4: UI.** The egui progress, error and conflict screens with gamepad support.
 5. **M5: saves and play time.** RetroArch Cloud Sync setup, standalone emulator saves, play sessions.
 6. **M6: release.** `setup` and `uninstall`, systemd units, CI and releases, README and docs.
