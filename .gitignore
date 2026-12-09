@@ -1,5 +1,8 @@
-dev/vm/data/
 /target
 .superpowers/
 dev/romm/data/
 dev/romm/.env.test
+
+# superpowers plans and working notes stay local
+docs/superpowers/plans/
+docs/superpowers/notes/

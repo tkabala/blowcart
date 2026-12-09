@@ -1,11 +1,11 @@
 # M1 verification: library in ES-DE
 
-Run on 2026-12-08 on a real device, not the dev VM. The VM was stuck at first boot.
+Run on 2026-12-08 on a real device.
 
 - **Device:** ASUS ROG Ally, SteamOS 3.9.5 (build 20261023.100), glibc 2.43
 - **Frontend:** EmuDeck, ES-DE AppImage, `MediaDirectory` = `~/Emulation/tools/downloaded_media`
 - **Server:** RomM 5.4.1 at on the local network, 15 platforms, about 5700 ROMs
-- **Binary:** release build from `m1-library`, copied with `DEPLOY_HOST=deck@… DEPLOY_PORT=22 dev/vm/deploy.sh`
+- **Binary:** release build from `m1-library`, copied with `DEPLOY_HOST=deck@… dev/deploy.sh`
 
 ## Results
 
@@ -24,15 +24,15 @@ Backups made before the first sync are on the device: `~/esde-gamelists-pre-blow
 
 ## Bugs found and fixed
 
-1. **Platform mapping keys** (`aa1e0c2`). The built-in table used IGDB slugs (`ps`,
+1. **Platform mapping keys** (`64f82bf`). The built-in table used IGDB slugs (`ps`,
    `genesis-slash-megadrive`, `turbografx16--1`). RomM 5.x's `fs_slug` for a recognised
    platform is its universal slug (`UniversalPlatformSlug` in `backend/utils/platform_slugs.py`:
    `psx`, `genesis`, `tg16`). Because of this, 820 games were unmapped. `ps3` was also added.
    Ruling: `genesis` maps to the ES-DE `genesis` system, because EmuDeck users' Genesis ROMs
    live there.
-2. **Empty cover path** (`4a61a19`). RomM sends `path_cover_large: ""` for a game with no
+2. **Empty cover path** (`01d0a61`). RomM sends `path_cover_large: ""` for a game with no
    cover. Fetching it requested `/assets/romm/resources/` and got 403, for 154 games.
-3. **Re-sync count** (`4a61a19`). Every known game was counted as `updated` (5608), even
+3. **Re-sync count** (`01d0a61`). Every known game was counted as `updated` (5608), even
    when nothing had changed. Now only a relink or a changed state row counts. Gamelist entries
    and missing covers are still refreshed.
 
@@ -46,5 +46,5 @@ Backups made before the first sync are on the device: `~/esde-gamelists-pre-blow
 
 - Spec §10 item 5 (reading `es_systems.xml` from the AppImage) waits until M2.
 - Multi-file games (101 here, mostly PSX) are skipped until M3.
-- Launching a RomM game needs the M4 launch wrapper. The Game Mode spike for it passed
-  (`dev/spike/RESULTS.md`).
+- Launching a RomM game needs the M4 launch wrapper. Game Mode was checked for it
+  (design spec §7).

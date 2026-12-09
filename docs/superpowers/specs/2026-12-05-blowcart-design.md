@@ -40,7 +40,7 @@ Each system's launch command in `~/ES-DE/custom_systems/es_systems.xml` gets a p
 <command label="Gambatte">/home/deck/.local/bin/blowcart launch %ROM% -- %EMULATOR_RETROARCH% -L %CORE_RETROARCH%/gambatte_libretro.so %ROM%</command>
 ```
 
-Evidence from the spike (ES-DE source, `es-app/src/FileData.cpp`):
+Evidence from ES-DE's source (`es-app/src/FileData.cpp`):
 - `findEmulator()` finds `%EMULATOR_…%` with `command.find()` and replaces it in place, so the variable doesn't need to be the first token. ES-DE expands every variable before running the command, so the wrapper receives the final, expanded emulator command line.
 - On Linux, ES-DE waits for the launched process to exit unless RunInBackground is set, so the wrapper sees the session end.
 - A custom `<system>` entry **replaces the whole built-in entry with the same name**. To wrap a system we copy its full built-in definition, including every alternative-emulator command, and add the prefix to each. On the AppImage the built-in `resources/systems/linux/es_systems.xml` is inside the AppImage; `ES-DE.AppImage --appimage-extract usr/share/es-de/resources/systems/linux/es_systems.xml` extracts just that file (about 14 ms). A native install's `/usr/share/es-de/...` copy is used too, and `esde.appimage` in `config.toml` overrides the location. The built-in file is read only when a managed system isn't already in `custom_systems/es_systems.xml`.
@@ -155,7 +155,7 @@ A built-in table from RomM platform slug (`fs_slug`) to ES-DE system name (for e
 | ES-DE running during `sync` | Deferred (see §5.1). |
 
 ## 6. Save sync detail
-- **RetroArch:** `setup` turns on RetroArch Cloud Sync (`cloud_sync_enable`, `cloud_sync_driver = "webdav"`, `cloud_sync_url = <romm>/retroarch/`, and credentials) in the EmuDeck RetroArch config. RetroArch then syncs saves itself on content load and close. The wrapper skips its own save steps for RetroArch commands. To check in the VM: the exact config keys, the authentication method the WebDAV endpoint accepts, and how it behaves with EmuDeck's save paths.
+- **RetroArch:** `setup` turns on RetroArch Cloud Sync (`cloud_sync_enable`, `cloud_sync_driver = "webdav"`, `cloud_sync_url = <romm>/retroarch/`, and credentials) in the EmuDeck RetroArch config. RetroArch then syncs saves itself on content load and close. The wrapper skips its own save steps for RetroArch commands. To check on a device: the exact config keys, the authentication method the WebDAV endpoint accepts, and how it behaves with EmuDeck's save paths.
 - **Standalone emulators:** a per-emulator table of save-file locations for the given game. v1 covers the emulators EmuDeck installs by default, in priority order: PCSX2, DuckStation, PPSSPP, Dolphin, then others as time allows. Slot `autosave`, `device_id` = this device.
 - Emulators not in the table: no save sync, and `status` says so.
 
@@ -166,7 +166,12 @@ egui running full screen through eframe, with gilrs for gamepad input and the ke
 - **Conflict screen:** two cards (this device / other device, with time and size). **A** picks the highlighted card.
 - Interim (M2): until egui arrives in M4, a zenity progress window (with Cancel) is used when there is a display and zenity is installed; otherwise progress goes to stderr.
 - With no display, or when `BLOWCART_HEADLESS=1` is set, progress is printed as lines on stderr.
-- Not yet verified: that the window is shown on top in SteamOS Game Mode (gamescope). The reasoning is that emulators launched by ES-DE appear fine, and our window is a child process in the same way. This is checked on the Ally with the probe in `dev/spike/` before the UI work begins.
+- Verified on 2026-12-08 (ROG Ally, SteamOS 3.9.5, ES-DE AppImage started from Steam in Game Mode, Flatpak RetroArch 1.22.2): a zenity window started by the wrapper is shown on top in Game Mode, the game then starts from the swapped file, and the wrapper gets the emulator's exit code after the game. What the wrapper sees there:
+  - ES-DE expands `%EMULATOR_RETROARCH%`, `%CORE_RETROARCH%` and `%ROM%` inside the wrapper's arguments, so the wrapper gets absolute paths, one per argv entry. A ROM path with spaces and parentheses arrives intact.
+  - `DISPLAY=:1` (gamescope Xwayland), `WAYLAND_DISPLAY` empty, `SteamGameId` set. The progress UI must be X11; a GTK or Qt window on `:1` works.
+  - Flatpak RetroArch can read ROMs under `$HOME` with EmuDeck's Flatpak permissions. Paths outside home are unchecked.
+  - A harmless `ld.so: … gameoverlayrenderer.so … wrong ELF class: ELFCLASS32` line appears on stderr (Steam's 32-bit overlay preload).
+  - A system's `<theme>` decides its carousel art; a system reusing `gb` looks like a second Game Boy tile, and its `<fullname>` doesn't show.
 
 ## 8. Installation and distribution
 - Release artifact: `blowcart-<ver>-x86_64-linux.tar.gz` containing the binary and the docs.
@@ -187,13 +192,12 @@ egui running full screen through eframe, with gilrs for gamepad input and the ke
 |---|---|
 | Unit | Placeholder writing and reading. Platform mapping. `gamelist.xml` merge, using real ES-DE files as test data and checking that ES-DE's own fields survive. Adding the `es_systems.xml` wrapper is safe to repeat and removing it restores the original, tested against the ES-DE built-in file and EmuDeck's file. Selecting the launch file. The order in which old games are removed. Matching sync-negotiation results to the right operations. |
 | Integration | The `romm` client against `wiremock`, using responses recorded from 5.4.1. `sync` and `launch` end-to-end against a temporary ES-DE folder layout. Optional: a real RomM 5.4.1 in Docker (`dev/romm/`: generated files, with the live tests marked `#[ignore]`). |
-| VM | SteamOS in Desktop Mode (`dev/vm/vm.sh`) with EmuDeck and ES-DE, scripted over SSH: setup, sync, a launch through ES-DE, and confirming the file is in place and saves are uploaded. |
 | Device | A manual checklist on the Ally in Game Mode: window shown on top, gamepad works, cancel works, return to ES-DE, saves synced. |
 
 ## 10. Verifications still open (do these before the parts that depend on them)
-1. On the Ally: the progress window is shown on top in Game Mode. Use the throwaway probe in `dev/spike/`.
+1. **Resolved (2026-12-08).** The progress window is shown on top in Game Mode (see §7).
 2. **Resolved (M2).** Whether ES-DE ignores games inside hidden folders: avoided. The author's ES-DE has `ShowHiddenFiles=true`, so the download temp dir lives at `<roms_dir>/.blowcart/tmp/`, outside every system dir. (`.esrs/<id>/` for M3 multi-file games still needs this check.)
-3. In the VM: what authentication RomM's RetroArch WebDAV endpoint accepts (client token or basic auth), and the RetroArch config keys.
+3. On a device: what authentication RomM's RetroArch WebDAV endpoint accepts (client token or basic auth), and the RetroArch config keys.
 4. Against 5.4.1: exact request and response schemas (record `openapi.json`).
 5. **Resolved (M2).** `--appimage-extract usr/share/es-de/resources/systems/linux/es_systems.xml` extracts only that file in about 14 ms; no mount or squashfs reading needed.
 

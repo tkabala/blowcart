@@ -43,7 +43,7 @@ Design: [docs/superpowers/specs/2026-12-05-blowcart-design.md](docs/superpowers/
 cargo build --release
 ```
 
-The binary is `target/release/blowcart`. `dev/vm/deploy.sh` builds it and copies it to a device over SSH.
+The binary is `target/release/blowcart`. `DEPLOY_HOST=deck@<device-ip> dev/deploy.sh` builds it and copies it to a device over SSH.
 
 ## License
 

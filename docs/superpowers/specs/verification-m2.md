@@ -1,6 +1,6 @@
 # M2 verification: play
 
-Run on 2026-12-09 on the ASUS ROG Ally (SteamOS 3.9.5, EmuDeck, ES-DE AppImage) against the RomM 5.4.1 server on the local network. Binary: release build of `m2-play` (215f3b7), deployed with `dev/vm/deploy.sh`.
+Run on 2026-12-09 on the ASUS ROG Ally (SteamOS 3.9.5, EmuDeck, ES-DE AppImage) against the RomM 5.4.1 server on the local network. Binary: release build of `m2-play` (dde8635), deployed with `dev/deploy.sh`.
 
 | Step | Check | Result |
 |---|---|---|
