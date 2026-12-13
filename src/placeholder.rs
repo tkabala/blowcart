@@ -18,16 +18,18 @@ pub struct Placeholder {
 }
 
 /// Writes `p` at `path` through a temp file and rename. Refuses with
-/// `AlreadyExists` if a real (non-placeholder) file is there.
+/// `AlreadyExists` if a real (non-placeholder) file or a folder is there.
 pub fn write(path: &Path, p: &Placeholder) -> io::Result<()> {
+    let taken = |what: &str| {
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} is {what}, not a placeholder", path.display()),
+        ))
+    };
     match read(path) {
         Ok(Some(_)) => {}
-        Ok(None) => {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!("{} is a real file, not a placeholder", path.display()),
-            ));
-        }
+        Ok(None) => return taken("a real file"),
+        Err(e) if e.kind() == io::ErrorKind::IsADirectory => return taken("a folder"),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }

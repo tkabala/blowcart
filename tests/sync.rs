@@ -1233,3 +1233,23 @@ fn multi_file_game_with_repeated_file_names_is_skipped() {
     );
     assert!(!e.home.path().join("Emulation/roms/psx/Game.m3u").exists());
 }
+
+#[test]
+fn remote_game_whose_path_became_a_folder_is_linked() {
+    let e = env();
+    sync_once(&e);
+    let snes = e.home.path().join("Emulation/roms/snes");
+    let path = snes.join("Chrono Trigger (USA).sfc");
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    fs::write(path.join("mine.txt"), b"the user's").unwrap();
+
+    let s = sync_once(&e);
+
+    assert_eq!(fs::read(path.join("mine.txt")).unwrap(), b"the user's");
+    let r = row_of(&e, 101);
+    assert_eq!(r.status, Status::LinkedLocal, "{s:?}");
+    // And the next sync settles.
+    sync_once(&e);
+    assert_eq!(row_of(&e, 101).status, Status::LinkedLocal);
+}
