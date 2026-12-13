@@ -22,6 +22,83 @@ pub struct Config {
     /// RomM `fs_slug` → ES-DE system name, overriding the built-in table.
     #[serde(default)]
     pub platform_map: BTreeMap<String, String>,
+    #[serde(default)]
+    pub cache: CacheConfig,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CacheConfig {
+    /// Free space on the game's system folder that launch evicts toward.
+    #[serde(default)]
+    pub min_free: ByteSize,
+}
+
+/// A size written like `20 GiB`; keeps its original text so saving doesn't rewrite it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ByteSize {
+    pub bytes: u64,
+    text: String,
+}
+
+impl ByteSize {
+    pub fn parse(s: &str) -> Result<ByteSize> {
+        let text = s.trim();
+        let split = text
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .unwrap_or(text.len());
+        let (num, unit) = text.split_at(split);
+        let unit = unit.strip_prefix(' ').unwrap_or(unit);
+        let (int, frac) = match num.split_once('.') {
+            Some((i, f)) => (i, Some(f)),
+            None => (num, None),
+        };
+        let digits = |d: &str| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit());
+        if !digits(int) || frac.is_some_and(|f| !digits(f)) {
+            anyhow::bail!("expected a size like \"20 GiB\", got {s:?}");
+        }
+        let mult: u64 = match unit {
+            "GiB" => 1 << 30,
+            "MiB" => 1 << 20,
+            "GB" => 1_000_000_000,
+            "MB" => 1_000_000,
+            _ => anyhow::bail!("unknown unit in {s:?}; use GiB, MiB, GB or MB"),
+        };
+        let value: f64 = num.parse()?;
+        Ok(ByteSize {
+            bytes: (value * mult as f64) as u64,
+            text: text.to_string(),
+        })
+    }
+}
+
+impl Default for ByteSize {
+    fn default() -> Self {
+        ByteSize::parse("20 GiB").expect("valid default")
+    }
+}
+
+impl fmt::Display for ByteSize {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl Serialize for ByteSize {
+    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.serialize_str(&self.text)
+    }
+}
+
+impl<'de> Deserialize<'de> for ByteSize {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        ByteSize::parse(&s).map_err(|e| serde::de::Error::custom(format!("cache.min_free: {e}")))
+    }
+}
+
+/// `1.5 GiB` style text for messages.
+pub fn gib(bytes: u64) -> String {
+    format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

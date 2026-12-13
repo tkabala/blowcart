@@ -121,6 +121,7 @@ fn login(url: &str, code: &str) -> Result<()> {
             esde: EsdeOverrides::default(),
             sync: SyncConfig::default(),
             platform_map: BTreeMap::new(),
+            cache: Default::default(),
         },
     };
     config::write_token(&config::config_dir(), &token)?;

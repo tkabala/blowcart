@@ -72,3 +72,54 @@ fn xdg_overrides() {
     assert_eq!(config::config_dir(), PathBuf::from("/x/blowcart"));
     assert_eq!(config::data_dir(), PathBuf::from("/y/blowcart"));
 }
+
+#[test]
+fn byte_sizes() {
+    for (s, n) in [
+        ("20 GiB", 20u64 << 30),
+        ("512MiB", 512 << 20),
+        ("1.5 GB", 1_500_000_000),
+        ("300 MB", 300_000_000),
+    ] {
+        assert_eq!(config::ByteSize::parse(s).unwrap().bytes, n, "{s}");
+    }
+    for s in ["20", "20 gb", "-1 GiB", "GiB", "1.2.3 GiB", ""] {
+        assert!(
+            config::ByteSize::parse(s).is_err(),
+            "{s:?} should be rejected"
+        );
+    }
+}
+
+#[test]
+fn cache_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "[romm]\nurl = \"https://r.example/\"\n").unwrap();
+    let cfg = config::load(&path).unwrap();
+    assert_eq!(cfg.cache.min_free.bytes, 20 << 30);
+    config::save(&path, &cfg).unwrap();
+    assert!(std::fs::read_to_string(&path).unwrap().contains("20 GiB"));
+}
+
+#[test]
+fn cache_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(
+        &path,
+        "[romm]\nurl = \"https://r.example/\"\n[cache]\nmin_free = \"1.5 GB\"\n",
+    )
+    .unwrap();
+    let cfg = config::load(&path).unwrap();
+    assert_eq!(cfg.cache.min_free.bytes, 1_500_000_000);
+    config::save(&path, &cfg).unwrap();
+    let again = config::load(&path).unwrap();
+    assert_eq!(again.cache.min_free.to_string(), "1.5 GB");
+    assert!(std::fs::read_to_string(&path).unwrap().contains("1.5 GB"));
+}
+
+#[test]
+fn gib_format() {
+    assert_eq!(config::gib(3 << 29), "1.5 GiB");
+}
