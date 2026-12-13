@@ -166,6 +166,11 @@ fn esde_paths() -> Result<EsdePaths> {
 /// database read-only so a running sync can't delay the game; an old schema
 /// falls back to a normal open, which migrates it.
 fn fast_path_lookup(rom: &Path) -> Option<GameRow> {
+    lookup(rom).filter(|row| matches!(row.status, Status::Local | Status::LinkedLocal))
+}
+
+/// The row for `rom`, any status, read as `fast_path_lookup` does.
+fn lookup(rom: &Path) -> Option<GameRow> {
     let db = state_path();
     if !db.exists() {
         return None;
@@ -175,7 +180,6 @@ fn fast_path_lookup(rom: &Path) -> Option<GameRow> {
         .ok()?;
     let paths = esde_paths().ok()?;
     row_for_path(&state, &paths, rom)
-        .filter(|row| matches!(row.status, Status::Local | Status::LinkedLocal))
 }
 
 /// Records a play after the command ran. Best effort, and never waits long.
@@ -237,11 +241,13 @@ pub fn run(rom: &Path, cmd: &[OsString]) -> i32 {
         }
         // A folder game we installed, reached by the folder's own path (the
         // placeholder's, before recovery finished the swap): run its inner
-        // file.
+        // file. Also when the row couldn't be settled (no manifest and RomM
+        // down): the folder is there either way.
         Err(_) if rom.is_dir() => {
             let inner = rom.file_name().map(|n| rom.join(n));
-            return match (fast_path_lookup(rom), inner) {
-                (Some(row), Some(inner)) if row.status == Status::Local && inner.is_file() => {
+            let ours = |s| matches!(s, Status::Local | Status::Downloading);
+            return match (lookup(rom), inner) {
+                (Some(row), Some(inner)) if ours(row.status) && inner.is_file() => {
                     let code = spawn_wait(&substitute(cmd, rom, &inner));
                     record_last_played(row.rom_id);
                     code

@@ -745,3 +745,43 @@ fn launch_settle_without_romm_still_runs() {
     );
     assert_eq!(e.row_now().status, Status::Downloading);
 }
+
+/// A swap finished but the manifest never written, and RomM down: the row
+/// can't be settled, yet the launch runs the inner file, keeps argv and the
+/// exit code, and warns.
+#[test]
+fn launch_after_finished_swap_without_manifest_or_romm() {
+    let e = Env::new();
+    let psx = psx_dir(&e);
+    let rom = psx.join("Game.m3u");
+    let new = psx.join("Game.m3u.blowcart-new");
+    fs::create_dir_all(&new).unwrap();
+    fs::write(new.join("Game.m3u"), "Game.cue\n").unwrap();
+    fs::write(new.join("Game.cue"), "cue!").unwrap();
+    folder_placeholder(&psx.join("Game.m3u.blowcart-old"));
+    State::open(&e.state_path())
+        .unwrap()
+        .upsert(&folder_row(Layout::M3uDir, Status::Downloading, "Game.m3u"))
+        .unwrap();
+    e.config("http://127.0.0.1:9");
+    let out = e.h().join("out");
+    let o = e
+        .cmd()
+        .arg("launch")
+        .arg(&rom)
+        .arg("--")
+        .args(args_script(&out))
+        .arg("-x")
+        .arg(&rom)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(3), "{err}");
+    assert_eq!(
+        fs::read_to_string(&out).unwrap(),
+        format!("-x|{}|", rom.join("Game.m3u").display())
+    );
+    assert!(err.contains("stays downloading"), "{err}");
+    assert!(rom.is_dir());
+    assert_eq!(e.row_now().status, Status::Downloading);
+}
