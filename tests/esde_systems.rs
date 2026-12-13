@@ -221,3 +221,97 @@ fn ensure_needs_no_builtin_when_system_present() {
     .unwrap();
     assert_eq!(w.missing, ["snes"]);
 }
+
+fn esde_home(custom: Option<&str>) -> (tempfile::TempDir, blowcart::esde::paths::EsdePaths) {
+    let home = tempfile::tempdir().unwrap();
+    let esde = home.path().join("ES-DE");
+    if let Some(c) = custom {
+        std::fs::create_dir_all(esde.join("custom_systems")).unwrap();
+        std::fs::write(esde.join("custom_systems/es_systems.xml"), c).unwrap();
+    }
+    let paths = blowcart::esde::paths::EsdePaths {
+        esde_dir: esde,
+        roms_dir: home.path().join("roms"),
+        media_dir: home.path().join("media"),
+    };
+    (home, paths)
+}
+
+/// An "AppImage" that extracts the built-in fixture.
+fn fake_builtin(home: &Path) -> EsdeOverrides {
+    let src = home.join("builtin.xml");
+    std::fs::write(&src, BUILTIN).unwrap();
+    let script = home.join("fake.AppImage");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n[ \"$1\" = --appimage-extract ] || exit 1\nmkdir -p \"AppDir/$(dirname \"$2\")\"\ncp '{}' \"AppDir/$2\"\n",
+            src.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    EsdeOverrides {
+        appimage: Some(script),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn parse_builtin_extensions() {
+    use blowcart::esde::systems::parse_extensions;
+    let m = parse_extensions(BUILTIN).unwrap();
+    assert!(m["psx"].contains(".m3u") && m["psx"].contains(".zip"));
+    assert!(m["gba"].contains(".zip") && !m["gba"].contains(".m3u"));
+    assert!(m["ps2"].contains(".m3u") && !m["ps2"].contains(".zip"));
+    assert!(m["psx"].iter().all(|e| *e == e.to_lowercase()));
+}
+
+#[test]
+fn parse_extensions_unescapes_and_lowercases() {
+    use blowcart::esde::systems::parse_extensions;
+    let doc = "<systemList><system><name>a&amp;b</name><extension>.CUE .Bin\n  .m3u&#32;.ZIP</extension></system><system><name>nox</name></system></systemList>";
+    let m = parse_extensions(doc).unwrap();
+    let got: Vec<&str> = m["a&b"].iter().map(String::as_str).collect();
+    assert_eq!(got, [".bin", ".cue", ".m3u", ".zip"]);
+    assert!(m["nox"].is_empty());
+    assert!(parse_extensions("<nope/>").is_err());
+}
+
+#[test]
+fn extensions_custom_only_without_builtin() {
+    use blowcart::esde::systems::extensions;
+    let (home, paths) = esde_home(Some(EMUDECK));
+    let ov = EsdeOverrides {
+        appimage: Some(home.path().join("missing.AppImage")),
+        ..Default::default()
+    };
+    let (m, err) = extensions(&paths, home.path(), &ov, &names(&["n3ds"]));
+    assert!(m["n3ds"].contains(".zip") && !m["n3ds"].contains(".desktop"));
+    assert!(err.is_none(), "built-in is not read when not needed");
+    let (m, err) = extensions(&paths, home.path(), &ov, &names(&["n3ds", "psx"]));
+    assert!(m.contains_key("n3ds") && !m.contains_key("psx"));
+    assert!(err.is_some());
+}
+
+#[test]
+fn extensions_fall_back_to_builtin() {
+    use blowcart::esde::systems::extensions;
+    let (home, paths) = esde_home(Some(EMUDECK));
+    let ov = fake_builtin(home.path());
+    let (m, err) = extensions(&paths, home.path(), &ov, &names(&["n3ds", "psx", "nosuch"]));
+    assert!(err.is_none());
+    assert!(!m["n3ds"].contains(".desktop"), "custom wins over built-in");
+    assert!(m["psx"].contains(".m3u"));
+    assert!(!m.contains_key("nosuch"));
+    // No custom file at all: everything from the built-in.
+    let (home, paths) = esde_home(None);
+    let ov = fake_builtin(home.path());
+    let (m, _) = extensions(&paths, home.path(), &ov, &names(&["ps2"]));
+    assert!(m["ps2"].contains(".m3u"));
+    // Unparseable custom file counts as empty.
+    let (home, paths) = esde_home(Some("<<<"));
+    let ov = fake_builtin(home.path());
+    let (m, err) = extensions(&paths, home.path(), &ov, &names(&["gba"]));
+    assert!(err.is_none() && m["gba"].contains(".zip"));
+}

@@ -6,6 +6,7 @@
 //! start of `<command>` texts changes. The original text stays escaped as it
 //! was; the prefix needs no escaping.
 
+use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -354,6 +355,65 @@ fn find_file(dir: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Lowercase extensions with the dot, as in ES-DE's `<extension>`.
+pub type Exts = BTreeSet<String>;
+
+/// Each system's `<name>` and its `<extension>` text, split on whitespace and
+/// lowercased. A system without `<extension>` gets an empty set.
+pub fn parse_extensions(xml: &str) -> Result<HashMap<String, Exts>> {
+    let (_, kids) = system_list(xml)?;
+    let mut out = HashMap::new();
+    for k in kids.iter().filter(|k| k.name.as_deref() == Some("system")) {
+        let inner = &xml[k.inner.clone()];
+        let children = nodes(inner)?;
+        let Some(name) = system_name(inner, &children)? else {
+            continue;
+        };
+        let mut exts = Exts::new();
+        for c in children
+            .iter()
+            .filter(|c| c.name.as_deref() == Some("extension"))
+        {
+            let text = unescape(&inner[c.inner.clone()]).context("bad <extension>")?;
+            exts.extend(text.split_whitespace().map(str::to_lowercase));
+        }
+        out.entry(name).or_insert_with(Exts::new).extend(exts);
+    }
+    Ok(out)
+}
+
+/// Extension lists of `systems`: from the custom file, and from ES-DE's own
+/// file for requested systems the custom file lacks. Systems found nowhere are
+/// absent. The error is why ES-DE's file couldn't be used when it was needed.
+pub fn extensions(
+    paths: &EsdePaths,
+    home: &Path,
+    ov: &EsdeOverrides,
+    systems: &[String],
+) -> (HashMap<String, Exts>, Option<String>) {
+    let file = paths.esde_dir.join("custom_systems/es_systems.xml");
+    let mut found: HashMap<String, Exts> = std::fs::read_to_string(&file)
+        .ok()
+        .and_then(|t| parse_extensions(&t).ok())
+        .unwrap_or_default();
+    found.retain(|k, _| systems.contains(k));
+    if systems.iter().all(|s| found.contains_key(s)) {
+        return (found, None);
+    }
+    let builtin = builtin_xml(home, ov).and_then(|t| parse_extensions(&t));
+    match builtin {
+        Ok(b) => {
+            for (k, v) in b {
+                if systems.contains(&k) {
+                    found.entry(k).or_insert(v);
+                }
+            }
+            (found, None)
+        }
+        Err(e) => (found, Some(format!("{e:#}"))),
+    }
 }
 
 /// Reads and wraps the custom systems file without writing anything. Returns
