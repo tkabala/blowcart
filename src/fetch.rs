@@ -1,13 +1,13 @@
 //! Turns a placeholder into the real game file: download, verify, put in place.
 
 use std::fs::{self, File};
-use std::io::{self, ErrorKind, Read};
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
-use sha1::{Digest, Sha1};
 
 use crate::esde::paths::EsdePaths;
+use crate::fsutil;
 use crate::placeholder::{self, Placeholder};
 use crate::progress::Progress;
 use crate::romm::{Download, Romm};
@@ -80,12 +80,12 @@ pub fn fetch_with(
         .and_then(|n| n.to_str())
         .context("ROM path has no file name")?;
 
-    let tmp = paths.roms_dir.join(format!(".{}/tmp", crate::APP));
-    fs::create_dir_all(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
-    let lock = File::create(tmp.join(format!("{}.lock", ph.rom_id)))?;
-    if lock.try_lock().is_err() {
+    let tmp = paths.tmp_dir();
+    let Some(_lock) = fsutil::try_game_lock(paths, ph.rom_id)
+        .with_context(|| format!("locking in {}", tmp.display()))?
+    else {
         bail!("already downloading this game");
-    }
+    };
     let part = tmp.join(format!("{}.part", ph.rom_id));
 
     let have = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
@@ -170,21 +170,7 @@ fn verify(part: &Path, ph: &Placeholder) -> Result<()> {
         bail!("size mismatch: got {len} bytes, expected {}", ph.size);
     }
     if let Some(want) = &ph.sha1 {
-        let mut f = File::open(part)?;
-        let mut hasher = Sha1::new();
-        let mut buf = vec![0u8; 256 * 1024];
-        loop {
-            let n = f.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-        }
-        let got: String = hasher
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let got = fsutil::sha1_file(part)?;
         if !got.eq_ignore_ascii_case(want) {
             bail!("sha1 mismatch: got {got}, expected {want}");
         }

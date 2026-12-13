@@ -8,10 +8,12 @@ pub mod fetch;
 pub mod fsutil;
 pub mod launch;
 pub mod layout;
+pub mod manifest;
 pub mod placeholder;
 pub mod progress;
 pub mod romm;
 pub mod state;
+pub mod swap;
 pub mod sync;
 
 /// The application name. Every path and user-facing string that needs it uses this.

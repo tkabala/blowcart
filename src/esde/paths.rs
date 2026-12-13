@@ -23,6 +23,16 @@ impl EsdePaths {
         self.roms_dir.join(system)
     }
 
+    /// blowcart's staging area: `<roms_dir>/.blowcart/tmp`.
+    pub fn tmp_dir(&self) -> PathBuf {
+        self.roms_dir.join(format!(".{}", crate::APP)).join("tmp")
+    }
+
+    /// Where a folder game is staged: `tmp/<id>`.
+    pub fn stage_dir(&self, rom_id: u64) -> PathBuf {
+        self.tmp_dir().join(rom_id.to_string())
+    }
+
     pub fn gamelist(&self, system: &str) -> PathBuf {
         self.esde_dir
             .join("gamelists")
