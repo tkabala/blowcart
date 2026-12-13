@@ -517,13 +517,6 @@ fn env() -> Env {
         .match_query(mockito::Matcher::UrlEncoded("offset".into(), "2".into()))
         .with_body(include_str!("fixtures/romm/roms_page2.json"))
         .create();
-    server
-        .mock("GET", "/api/roms/103")
-        .with_body(detail_body(
-            &["Multi (Disc 1).cue", "Multi (Disc 2).cue"],
-            None,
-        ))
-        .create();
     // ES-DE's built-in systems as the custom file: the extension lists.
     let custom = home.path().join("ES-DE/custom_systems");
     fs::create_dir_all(&custom).unwrap();

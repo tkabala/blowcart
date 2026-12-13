@@ -61,10 +61,6 @@ fn env_with(config: Option<&str>, platform3: &str) -> Env {
             .create();
     }
     server
-        .mock("GET", "/api/roms/103")
-        .with_body(r#"{"files": [{"id": 9001, "file_name": "Multi (Disc 1).cue", "file_size_bytes": 1, "sha1_hash": null}, {"id": 9002, "file_name": "Multi (Disc 2).cue", "file_size_bytes": 1, "sha1_hash": null}]}"#)
-        .create();
-    server
         .mock("GET", Matcher::Regex("^/assets/".into()))
         .with_body("PNG")
         .create();
@@ -167,7 +163,12 @@ fn login_saves_config_and_token() {
 
 #[test]
 fn dry_run_writes_nothing() {
-    let e = env(Some(""));
+    let mut e = env(Some(""));
+    let detail = e
+        .server
+        .mock("GET", Matcher::Regex(r"^/api/roms/\d+$".into()))
+        .expect(0)
+        .create();
     let before = tree(e.home.path());
     let o = cmd(&e).args(["sync", "--dry-run"]).output().unwrap();
     assert!(o.status.success(), "{}", stderr(&o));
@@ -187,6 +188,7 @@ fn dry_run_writes_nothing() {
         stderr(&o)
     );
     assert_eq!(before, tree(e.home.path()));
+    detail.assert();
 }
 
 #[test]
@@ -322,9 +324,11 @@ fn skip_lines_printed() {
         "[sync]\nplatforms = [\"vectrex-xyz\"]\n[platform_map]\nvectrex-xyz = \"gba\"\n",
         &page,
     );
-    e.server
-        .mock("GET", "/api/roms/303")
-        .with_body(r#"{"files": [{"id": 9001, "file_name": "M (Disc 1).gba", "file_size_bytes": 1, "sha1_hash": null}]}"#)
+    // gba has no .m3u: the outcome can't depend on the files.
+    let detail = e
+        .server
+        .mock("GET", Matcher::Regex(r"^/api/roms/\d+$".into()))
+        .expect(0)
         .create();
     let o = cmd(&e).arg("sync").output().unwrap();
     assert!(o.status.success(), "{}", stderr(&o));
@@ -334,6 +338,7 @@ fn skip_lines_printed() {
         "{out}"
     );
     assert!(out.contains("created: 0"), "{out}");
+    detail.assert();
 }
 
 fn custom_file(e: &Env) -> std::path::PathBuf {

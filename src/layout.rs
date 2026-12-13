@@ -36,11 +36,14 @@ fn lists(exts: &Exts, ext: &str) -> bool {
     exts.contains(&ext.to_ascii_lowercase())
 }
 
-/// Whether choosing a layout needs the game's file list.
+/// Whether choosing a layout needs the game's file list: false when `choose`
+/// decides without it (no extension list, a system without `.m3u`, ...).
 pub fn needs_files(rom: &Rom, exts: Option<&Exts>) -> bool {
-    rom.has_multiple_files
-        || rom.has_nested_single_file
-        || (lower_ext(&rom.fs_name) == ".zip" && exts.is_none_or(|e| !e.contains(".zip")))
+    if rom.has_multiple_files {
+        return exts.is_some_and(|e| e.contains(".m3u"));
+    }
+    rom.has_nested_single_file
+        || (lower_ext(&rom.fs_name) == ".zip" && exts.is_some_and(|e| !e.contains(".zip")))
 }
 
 pub fn choose(
@@ -419,11 +422,18 @@ mod tests {
 
     #[test]
     fn needs_files_rules() {
-        assert!(needs_files(&multi("G"), None));
-        assert!(needs_files(&rom("G.zip"), None));
+        assert!(needs_files(&multi("G"), Some(&exts(&[".m3u"]))));
         assert!(needs_files(&rom("G.zip"), Some(&exts(&[".sfc"]))));
         assert!(!needs_files(&rom("G.zip"), Some(&exts(&[".zip"]))));
         assert!(!needs_files(&rom("G.sfc"), None));
+        // The outcome can't depend on the files: no call.
+        assert!(!needs_files(&multi("G"), None));
+        assert!(!needs_files(&multi("G"), Some(&exts(&[".cue"]))));
+        assert!(!needs_files(&rom("G.zip"), None));
+        assert!(!needs_files(&rom("G.7z"), None));
+        let mut n = rom("Folder");
+        n.has_nested_single_file = true;
+        assert!(needs_files(&n, None));
     }
 
     #[test]

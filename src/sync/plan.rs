@@ -36,7 +36,8 @@ impl RemoteGame {
 
 /// Gives each game its layout and ES-DE name. The game's file list is asked
 /// for (`files`) only when the choice needs it and the game is new or changed:
-/// a row with RomM's hash and size and a layout other than `file` is reused.
+/// a row in the same system with RomM's hash and size and a layout other than
+/// `file` is reused.
 /// A system missing from `exts` makes the choice without an extension list.
 /// A failed `files` call fails the whole resolve.
 pub fn resolve(
@@ -50,7 +51,10 @@ pub fn resolve(
     for (rom, system) in roms {
         let ex = exts.get(&system);
         let reuse = by_id.get(&rom.id).filter(|r| {
-            r.sha1 == rom.sha1_hash && r.size == rom.fs_size_bytes && r.layout != Layout::File
+            r.system == system
+                && r.sha1 == rom.sha1_hash
+                && r.size == rom.fs_size_bytes
+                && r.layout != Layout::File
         });
         let chosen = if !layout::needs_files(&rom, ex) {
             layout::choose(&rom, None, ex)
@@ -397,6 +401,52 @@ mod tests {
         fn kind(&self, _: &str, _: &str) -> FileKind {
             FileKind::Missing
         }
+    }
+
+    #[test]
+    fn reuse_needs_the_same_system() {
+        let m3u: Exts = [".cue".to_string(), ".m3u".to_string()].into();
+        let exts: HashMap<String, Exts> =
+            [("psx".to_string(), m3u.clone()), ("ps2".to_string(), m3u)].into();
+        let multi = Rom {
+            has_multiple_files: true,
+            ..rom(1, "Game")
+        };
+        let row = GameRow {
+            rom_id: 1,
+            system: "psx".into(),
+            rel_path: "Game.m3u".into(),
+            sha1: None,
+            size: 1,
+            status: Status::Remote,
+            pinned: false,
+            last_played: None,
+            layout: Layout::M3uDir,
+            local_since: None,
+        };
+        let disc = RomFile {
+            id: 9,
+            file_name: "Game.cue".into(),
+            file_size_bytes: 1,
+            sha1_hash: None,
+            archive_members: None,
+        };
+        let mut calls = 0;
+        let mut files = |_| {
+            calls += 1;
+            Ok(vec![disc.clone()])
+        };
+        let rows = std::slice::from_ref(&row);
+        let same = vec![(multi.clone(), "psx".to_string())];
+        let g = resolve(same, rows, &exts, &mut files).unwrap();
+        assert_eq!(
+            (g[0].layout, g[0].name.as_str()),
+            (Layout::M3uDir, "Game.m3u")
+        );
+        let moved = vec![(multi, "ps2".to_string())];
+        let g = resolve(moved, rows, &exts, &mut files).unwrap();
+        assert_eq!((g[0].layout, g[0].skip), (Layout::M3uDir, None));
+        assert_eq!(calls, 1);
     }
 
     #[test]
