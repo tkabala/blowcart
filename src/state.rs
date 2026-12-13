@@ -1,10 +1,11 @@
 //! The SQLite state database: the single source of truth for which local file
 //! belongs to which RomM game.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Status {
@@ -42,6 +43,41 @@ impl Status {
     }
 }
 
+/// How a game is laid out on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Layout {
+    /// One file in the system folder.
+    #[default]
+    File,
+    /// One file in a subfolder of the system folder.
+    Nested,
+    /// A zip, unpacked on download.
+    Unpack,
+    /// A `Name.m3u/` folder holding several files.
+    M3uDir,
+}
+
+impl Layout {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Layout::File => "file",
+            Layout::Nested => "nested",
+            Layout::Unpack => "unpack",
+            Layout::M3uDir => "m3u-dir",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Layout> {
+        Ok(match s {
+            "file" => Layout::File,
+            "nested" => Layout::Nested,
+            "unpack" => Layout::Unpack,
+            "m3u-dir" => Layout::M3uDir,
+            other => bail!("unknown layout {other:?}"),
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GameRow {
     pub rom_id: u64,
@@ -53,15 +89,20 @@ pub struct GameRow {
     pub status: Status,
     pub pinned: bool,
     pub last_played: Option<i64>,
+    pub layout: Layout,
+    /// Unix seconds of the download; orders never-played games for eviction.
+    pub local_since: Option<i64>,
 }
 
 pub struct State {
     conn: Connection,
+    dir: PathBuf,
 }
 
 /// Schema migrations, DDL only. Entry `i` takes the database from
 /// `user_version == i` to `i + 1`. Never edit an entry once released.
-const MIGRATIONS: &[&str] = &["CREATE TABLE IF NOT EXISTS games (
+const MIGRATIONS: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS games (
          rom_id INTEGER PRIMARY KEY,
          system TEXT NOT NULL,
          rel_path TEXT NOT NULL,
@@ -71,7 +112,10 @@ const MIGRATIONS: &[&str] = &["CREATE TABLE IF NOT EXISTS games (
          pinned INTEGER NOT NULL DEFAULT 0,
          last_played INTEGER,
          UNIQUE(system, rel_path)
-     )"];
+     )",
+    "ALTER TABLE games ADD COLUMN layout TEXT NOT NULL DEFAULT 'file';
+     ALTER TABLE games ADD COLUMN local_since INTEGER;",
+];
 
 pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;
 
@@ -97,7 +141,8 @@ fn migrate(conn: &mut Connection, migrations: &[&str]) -> Result<()> {
     Ok(())
 }
 
-const COLUMNS: &str = "rom_id, system, rel_path, sha1, size, status, pinned, last_played";
+const COLUMNS: &str =
+    "rom_id, system, rel_path, sha1, size, status, pinned, last_played, layout, local_since";
 
 impl State {
     pub fn open(path: &Path) -> Result<State> {
@@ -108,7 +153,64 @@ impl State {
             Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         migrate(&mut conn, MIGRATIONS)?;
-        Ok(State { conn })
+        Ok(State {
+            conn,
+            dir: path.parent().unwrap_or(Path::new("")).to_path_buf(),
+        })
+    }
+
+    /// Opens an existing database read-only: no migrations, no waiting on a
+    /// writer. Errors when the file is missing or not at the current schema.
+    pub fn open_readonly(path: &Path) -> Result<State> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .with_context(|| format!("opening {}", path.display()))?;
+        conn.busy_timeout(Duration::ZERO)?;
+        let v: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if v != SCHEMA_VERSION {
+            bail!("state schema is {v}, expected {SCHEMA_VERSION}");
+        }
+        Ok(State {
+            conn,
+            dir: path.parent().unwrap_or(Path::new("")).to_path_buf(),
+        })
+    }
+
+    /// Caps how long a write waits for another writer.
+    pub fn set_busy_timeout(&self, d: Duration) -> Result<()> {
+        self.conn.busy_timeout(d)?;
+        Ok(())
+    }
+
+    /// `<db dir>/manifests/<rom_id>.json`
+    pub fn manifest_path(&self, rom_id: u64) -> PathBuf {
+        self.dir.join("manifests").join(format!("{rom_id}.json"))
+    }
+
+    pub fn set_local(&mut self, rom_id: u64, now: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE games SET status = 'local', local_since = ?2 WHERE rom_id = ?1",
+            params![rom_id as i64, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_remote(&mut self, rom_id: u64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE games SET status = 'remote', local_since = NULL WHERE rom_id = ?1",
+            params![rom_id as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_pinned(&mut self, rom_id: u64, pinned: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE games SET pinned = ?2 WHERE rom_id = ?1",
+            params![rom_id as i64, pinned],
+        )?;
+        Ok(())
     }
 
     pub fn upsert(&mut self, row: &GameRow) -> Result<()> {
@@ -197,12 +299,13 @@ impl State {
 
 fn upsert_on(conn: &Connection, row: &GameRow) -> Result<()> {
     conn.execute(
-        "INSERT INTO games (rom_id, system, rel_path, sha1, size, status, pinned, last_played)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+        "INSERT INTO games (rom_id, system, rel_path, sha1, size, status, pinned, last_played, layout, local_since)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
          ON CONFLICT(rom_id) DO UPDATE SET
              system = excluded.system, rel_path = excluded.rel_path, sha1 = excluded.sha1,
              size = excluded.size, status = excluded.status, pinned = excluded.pinned,
-             last_played = excluded.last_played",
+             last_played = excluded.last_played, layout = excluded.layout,
+             local_since = excluded.local_since",
         params![
             row.rom_id as i64,
             row.system,
@@ -212,6 +315,8 @@ fn upsert_on(conn: &Connection, row: &GameRow) -> Result<()> {
             row.status.as_str(),
             row.pinned,
             row.last_played,
+            row.layout.as_str(),
+            row.local_since,
         ],
     )
     .with_context(|| {
@@ -235,8 +340,17 @@ fn from_row(r: &Row<'_>) -> rusqlite::Result<Result<GameRow>> {
         status: Status::Remote,
         pinned: r.get(6)?,
         last_played: r.get(7)?,
+        layout: Layout::File,
+        local_since: r.get(9)?,
     };
-    Ok(Status::parse(&status).map(|status| GameRow { status, ..row }))
+    let layout: String = r.get(8)?;
+    Ok(Status::parse(&status).and_then(|status| {
+        Ok(GameRow {
+            status,
+            layout: Layout::parse(&layout)?,
+            ..row
+        })
+    }))
 }
 
 #[cfg(test)]
@@ -253,6 +367,8 @@ mod tests {
             status: Status::Remote,
             pinned: false,
             last_played: None,
+            layout: Layout::File,
+            local_since: None,
         }
     }
 
@@ -357,7 +473,7 @@ mod tests {
     }
 
     #[test]
-    fn opens_m1_database() {
+    fn opens_m1_database_as_v2() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.db");
         m1_db(&path);
@@ -420,5 +536,79 @@ mod tests {
                 ..row(1, "A.sfc")
             })
         );
+    }
+
+    #[test]
+    fn opens_m2_database_as_v2() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        m1_db(&path);
+        let st = State::open(&path).unwrap();
+        let r = st.by_rom_id(1).unwrap().unwrap();
+        assert_eq!(r.layout, Layout::File);
+        assert_eq!(r.local_since, None);
+        drop(st);
+        assert_eq!(version(&path), 2);
+    }
+
+    #[test]
+    fn open_readonly_refuses_old_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        m1_db(&path);
+        assert!(State::open_readonly(&path).is_err());
+        assert_eq!(version(&path), 1);
+        assert!(State::open_readonly(&dir.path().join("none.db")).is_err());
+    }
+
+    #[test]
+    fn open_readonly_reads_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        State::open(&path)
+            .unwrap()
+            .upsert(&row(1, "A.sfc"))
+            .unwrap();
+        let mut ro = State::open_readonly(&path).unwrap();
+        assert_eq!(ro.by_rom_id(1).unwrap(), Some(row(1, "A.sfc")));
+        assert!(ro.set_last_played(1, 1).is_err());
+    }
+
+    #[test]
+    fn set_local_then_remote() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = State::open(&dir.path().join("state.db")).unwrap();
+        st.upsert(&row(1, "A.sfc")).unwrap();
+        st.set_local(1, 42).unwrap();
+        let r = st.by_rom_id(1).unwrap().unwrap();
+        assert_eq!((r.status, r.local_since), (Status::Local, Some(42)));
+        st.set_remote(1).unwrap();
+        let r = st.by_rom_id(1).unwrap().unwrap();
+        assert_eq!((r.status, r.local_since), (Status::Remote, None));
+        st.set_pinned(1, true).unwrap();
+        assert!(st.by_rom_id(1).unwrap().unwrap().pinned);
+        assert_eq!(
+            st.manifest_path(5),
+            dir.path().join("manifests").join("5.json")
+        );
+    }
+
+    #[test]
+    fn layout_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = State::open(&dir.path().join("state.db")).unwrap();
+        for (i, l) in [Layout::File, Layout::Nested, Layout::Unpack, Layout::M3uDir]
+            .into_iter()
+            .enumerate()
+        {
+            let r = GameRow {
+                layout: l,
+                ..row(i as u64 + 1, &format!("{i}.sfc"))
+            };
+            st.upsert(&r).unwrap();
+            assert_eq!(st.by_rom_id(r.rom_id).unwrap(), Some(r));
+            assert_eq!(Layout::parse(l.as_str()).unwrap(), l);
+        }
+        assert!(Layout::parse("x").is_err());
     }
 }

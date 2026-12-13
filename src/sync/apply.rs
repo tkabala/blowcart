@@ -10,7 +10,7 @@ use crate::esde::gamelist::{self, GameMeta};
 use crate::esde::paths::EsdePaths;
 use crate::placeholder::{self, Placeholder};
 use crate::romm::{Rom, Romm};
-use crate::state::{GameRow, State, Status};
+use crate::state::{GameRow, Layout, State, Status};
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Summary {
@@ -377,6 +377,8 @@ fn new_row(game: &RemoteGame, status: Status) -> GameRow {
         status,
         pinned: false,
         last_played: None,
+        layout: Layout::File,
+        local_since: None,
     }
 }
 

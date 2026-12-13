@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use assert_cmd::Command;
 use blowcart::placeholder::{self, Placeholder};
-use blowcart::state::{GameRow, State, Status};
+use blowcart::state::{GameRow, Layout, State, Status};
 use sha1::{Digest, Sha1};
 
 const BODY: &[u8] = b"0123456789abcdefghij";
@@ -49,6 +49,8 @@ impl Env {
             status,
             pinned: false,
             last_played: None,
+            layout: Layout::File,
+            local_since: None,
         })
         .unwrap();
     }
@@ -359,6 +361,8 @@ fn awkward_file_name_reaches_command_byte_identical() {
         status: Status::Local,
         pinned: false,
         last_played: None,
+        layout: Layout::File,
+        local_since: None,
     })
     .unwrap();
     drop(st);
@@ -378,4 +382,56 @@ fn awkward_file_name_reaches_command_byte_identical() {
         format!("{}|", rom.display()).into_bytes()
     );
     assert!(e.row_now().last_played.is_some());
+}
+
+#[test]
+fn fast_path_on_m2_database() {
+    let e = Env::new();
+    fs::write(e.rom(), BODY).unwrap();
+    // A schema-1 database, as M2 left it.
+    fs::create_dir_all(e.state_path().parent().unwrap()).unwrap();
+    let conn = rusqlite::Connection::open(e.state_path()).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE games (rom_id INTEGER PRIMARY KEY, system TEXT NOT NULL, rel_path TEXT NOT NULL,
+            sha1 TEXT, size INTEGER NOT NULL, status TEXT NOT NULL, pinned INTEGER NOT NULL DEFAULT 0,
+            last_played INTEGER, UNIQUE(system, rel_path));
+         INSERT INTO games (rom_id, system, rel_path, size, status) VALUES (7, 'snes', 'My Game (USA).sfc', 3, 'local');
+         PRAGMA user_version = 1;",
+    )
+    .unwrap();
+    drop(conn);
+    let o = e
+        .cmd()
+        .arg("launch")
+        .arg(e.rom())
+        .args(["--", "true"])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0));
+    assert!(e.row_now().last_played.is_some());
+    let v: u32 = rusqlite::Connection::open(e.state_path())
+        .unwrap()
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(v, 2);
+}
+
+#[test]
+fn fast_path_not_blocked_by_writer() {
+    let e = Env::new();
+    fs::write(e.rom(), BODY).unwrap();
+    e.row(Status::Local);
+    let writer = rusqlite::Connection::open(e.state_path()).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let t = std::time::Instant::now();
+    let o = e
+        .cmd()
+        .arg("launch")
+        .arg(e.rom())
+        .args(["--", "true"])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0));
+    assert!(t.elapsed() < std::time::Duration::from_secs(3));
+    drop(writer);
 }

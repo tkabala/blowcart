@@ -8,7 +8,7 @@ use blowcart::fetch::{FetchEnv, Fetched, fetch, fetch_with};
 use blowcart::placeholder::{self, Placeholder};
 use blowcart::progress::Progress;
 use blowcart::romm::{Flow, Romm};
-use blowcart::state::{GameRow, State, Status};
+use blowcart::state::{GameRow, Layout, State, Status};
 use sha1::{Digest, Sha1};
 
 const BODY: &[u8] = b"0123456789abcdefghij";
@@ -85,6 +85,8 @@ fn setup(sha1: Option<String>, size: u64) -> Env {
             status: Status::Remote,
             pinned: false,
             last_played: None,
+            layout: Layout::File,
+            local_since: None,
         })
         .unwrap();
     let tmp = paths.roms_dir.join(".blowcart/tmp");

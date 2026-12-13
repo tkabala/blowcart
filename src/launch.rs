@@ -9,7 +9,7 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow, bail};
 
@@ -71,17 +71,28 @@ fn esde_paths() -> Result<EsdePaths> {
     paths::discover(&home(), &ov)
 }
 
-/// The state and row for a real file we know, or `None` if it is not ours or
-/// anything is off. Never fails: the caller runs the command either way.
-fn fast_path_lookup(rom: &Path) -> Option<(State, GameRow)> {
+/// The row for a real file we know, or `None` if it is not ours or anything
+/// is off. Never fails: the caller runs the command either way. Opens the
+/// database read-only so a running sync can't delay the game; an old schema
+/// falls back to a normal open, which migrates it.
+fn fast_path_lookup(rom: &Path) -> Option<GameRow> {
     let db = state_path();
     if !db.exists() {
         return None;
     }
-    let state = State::open(&db).ok()?;
+    let state = State::open_readonly(&db)
+        .or_else(|_| State::open(&db))
+        .ok()?;
     let paths = esde_paths().ok()?;
-    let row = local_row(&state, &paths, rom)?;
-    Some((state, row))
+    local_row(&state, &paths, rom)
+}
+
+/// Records a play after the command ran. Best effort, and never waits long.
+fn record_last_played(rom_id: u64) {
+    if let Ok(mut state) = State::open(&state_path()) {
+        let _ = state.set_busy_timeout(Duration::from_millis(500));
+        let _ = state.set_last_played(rom_id, now());
+    }
 }
 
 /// Runs the command to completion and returns its exit code.
@@ -123,9 +134,9 @@ pub fn run(rom: &Path, cmd: &[OsString]) -> i32 {
     let ph = match placeholder::read(rom) {
         Ok(None) => {
             return match fast_path_lookup(rom) {
-                Some((mut state, row)) => {
+                Some(row) => {
                     let code = spawn_wait(cmd);
-                    let _ = state.set_last_played(row.rom_id, now());
+                    record_last_played(row.rom_id);
                     code
                 }
                 None => exec(cmd),

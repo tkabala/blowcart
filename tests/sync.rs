@@ -5,7 +5,7 @@ use std::path::Path;
 use blowcart::config::{BaseUrl, EsdeOverrides};
 use blowcart::esde::paths::discover;
 use blowcart::romm::{Rom, Romm};
-use blowcart::state::{GameRow, State, Status};
+use blowcart::state::{GameRow, Layout, State, Status};
 use blowcart::sync::{
     Action, FileKind, Fs, RealFs, RemoteGame, SkipReason, apply, plan, removal_guard,
 };
@@ -64,6 +64,8 @@ fn row(id: u64, rel: &str, status: Status) -> GameRow {
         status,
         pinned: false,
         last_played: None,
+        layout: Layout::File,
+        local_since: None,
     }
 }
 
