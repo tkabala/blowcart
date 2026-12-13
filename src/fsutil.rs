@@ -68,6 +68,8 @@ pub fn try_game_lock(paths: &EsdePaths, rom_id: u64) -> io::Result<Option<File>>
 }
 
 /// Whether someone holds the game's lock. False when there is no lock file.
+/// It tests by taking a free lock for a moment, so a `try_game_lock` racing
+/// with it can see the lock as held.
 pub fn lock_held(paths: &EsdePaths, rom_id: u64) -> bool {
     File::open(lock_path(paths, rom_id))
         .is_ok_and(|f| matches!(f.try_lock(), Err(fs::TryLockError::WouldBlock)))

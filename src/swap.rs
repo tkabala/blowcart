@@ -17,8 +17,9 @@ use crate::placeholder::{self, Placeholder};
 
 /// Test seam.
 pub struct SwapEnv<'a> {
-    /// Moves the staged folder to `.blowcart-new`, and back if the placeholder
-    /// changed. The default is `fs::rename`.
+    /// Every rename of the swap (staged folder to `.blowcart-new` and back,
+    /// placeholder to `.blowcart-old`, `.blowcart-new` to the game's name).
+    /// The default is `fs::rename`.
     pub rename: &'a dyn Fn(&Path, &Path) -> io::Result<()>,
 }
 
@@ -89,25 +90,33 @@ pub fn install_dir(staged: &Path, dest: &Path, ph: &Placeholder, env: &SwapEnv) 
         return Err(changed());
     }
     // 3. The placeholder steps aside.
-    fs::rename(dest, &old)
+    (env.rename)(dest, &old)
         .with_context(|| format!("renaming {} to {}", dest.display(), old.display()))?;
     // 4. The folder takes its place.
-    if let Err(e) = fs::rename(&new, dest) {
-        let _ = fs::rename(&old, dest);
+    if let Err(e) = (env.rename)(&new, dest) {
+        let _ = (env.rename)(&old, dest);
         return Err(e).with_context(|| format!("renaming {} to {}", new.display(), dest.display()));
     }
-    // 5. The placeholder goes.
+    // 5. The placeholder goes (only a placeholder: never a real file).
+    if !placeholder::is_placeholder(&old) {
+        bail!(
+            "{} is not a placeholder: check it and delete it",
+            old.display()
+        );
+    }
     fs::remove_file(&old).with_context(|| format!("deleting {}", old.display()))?;
     Ok(())
 }
 
 /// Renames `from` to `to`; across filesystems, copies (every file synced)
-/// and then removes `from`. A failed copy removes what it made of `to`.
+/// and then removes `from`. A failed copy removes what it made of `to`; a
+/// `to` that already exists is an error and is left alone.
 fn move_dir(from: &Path, to: &Path, env: &SwapEnv) -> Result<()> {
     match (env.rename)(from, to) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == ErrorKind::CrossesDevices => {
-            if let Err(e) = copy_dir(from, to) {
+            fs::create_dir(to).with_context(|| format!("creating {}", to.display()))?;
+            if let Err(e) = copy_into(from, to) {
                 let _ = fs::remove_dir_all(to);
                 return Err(e)
                     .with_context(|| format!("copying {} to {}", from.display(), to.display()));
@@ -120,14 +129,15 @@ fn move_dir(from: &Path, to: &Path, env: &SwapEnv) -> Result<()> {
     }
 }
 
-fn copy_dir(from: &Path, to: &Path) -> io::Result<()> {
-    fs::create_dir(to)?;
+/// Copies the contents of `from` into the existing folder `to`.
+fn copy_into(from: &Path, to: &Path) -> io::Result<()> {
     for entry in fs::read_dir(from)? {
         let entry = entry?;
         let (src, dst) = (entry.path(), to.join(entry.file_name()));
         let kind = entry.file_type()?;
         if kind.is_dir() {
-            copy_dir(&src, &dst)?;
+            fs::create_dir(&dst)?;
+            copy_into(&src, &dst)?;
         } else if kind.is_file() {
             fs::copy(&src, &dst)?;
             File::open(&dst)?.sync_all()?;
@@ -143,7 +153,9 @@ fn copy_dir(from: &Path, to: &Path) -> io::Result<()> {
 
 /// Finishes or undoes a swap at `dest` that was interrupted (spec §5.1). Never
 /// deletes anything but a `.blowcart-old` placeholder or a `.blowcart-new`
-/// beside a placeholder; any other mix is an error naming the path.
+/// beside a placeholder; any other mix is an error naming the path. Call it
+/// holding the game's lock (`fsutil::try_game_lock`): a swap in progress
+/// looks just like an interrupted one.
 pub fn recover(dest: &Path) -> Result<Recovered> {
     let new = new_path(dest);
     let old = old_path(dest);
@@ -295,6 +307,42 @@ mod tests {
         let env = SwapEnv { rename: &rename };
         install_dir(&staged, &dest, &ph(100), &env).unwrap();
         assert_installed(&staged, &dest);
+    }
+
+    #[test]
+    fn cross_device_move_leaves_existing_target() {
+        let (root, staged, _dest) = setup();
+        let target = root.path().join("there");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("mine"), "user data").unwrap();
+        let rename = |_: &Path, _: &Path| Err(io::Error::from(io::ErrorKind::CrossesDevices));
+        let env = SwapEnv { rename: &rename };
+        assert!(move_dir(&staged, &target, &env).is_err());
+        assert_eq!(
+            fs::read_to_string(target.join("mine")).unwrap(),
+            "user data"
+        );
+        assert_eq!(fs::read_to_string(staged.join("a.cue")).unwrap(), "cue");
+    }
+
+    #[test]
+    fn install_dir_keeps_real_old() {
+        // Something replaces `-old` with a real file between steps 3 and 5.
+        let (_root, staged, dest) = setup();
+        let old = old_path(&dest);
+        let rename = |a: &Path, b: &Path| {
+            fs::rename(a, b)?;
+            if b == old {
+                fs::write(&old, "real").unwrap();
+            }
+            Ok(())
+        };
+        let env = SwapEnv { rename: &rename };
+        let err = install_dir(&staged, &dest, &ph(100), &env)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Game.m3u.blowcart-old"), "{err}");
+        assert_eq!(fs::read_to_string(&old).unwrap(), "real");
     }
 
     #[test]
