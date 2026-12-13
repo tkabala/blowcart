@@ -1205,3 +1205,31 @@ fn zip_on_gba_stays_file() {
         &e.home.path().join("Emulation/roms/gba/Game.zip")
     ));
 }
+
+#[test]
+fn multi_file_game_with_repeated_file_names_is_skipped() {
+    let mut e = env();
+    // `Disc 1/Track 01.bin` and `Disc 2/Track 01.bin` in RomM.
+    e.server
+        .mock("GET", "/api/roms/500")
+        .with_body(detail_body(
+            &[
+                "Game (Disc 1).cue",
+                "Track 01.bin",
+                "Game (Disc 2).cue",
+                "Track 01.bin",
+            ],
+            None,
+        ))
+        .create();
+    let remote = resolve_as(&e, vec![multi(500, "Game")], "psx");
+    let s = sync_with(&e, &remote);
+    assert_eq!(s.created, 0, "{s:?}");
+    assert_eq!(s.skipped.get(&SkipReason::DuplicateName), Some(&1), "{s:?}");
+    assert!(
+        s.warnings.iter().any(|w| w.contains("same name")),
+        "{:?}",
+        s.warnings
+    );
+    assert!(!e.home.path().join("Emulation/roms/psx/Game.m3u").exists());
+}

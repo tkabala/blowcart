@@ -69,6 +69,12 @@ pub fn choose(
             return Err(SkipReason::BadName);
         }
         let names: Vec<&str> = files.iter().map(|f| f.file_name.as_str()).collect();
+        // One folder holds them all, and SD cards ignore case.
+        let mut lower: Vec<String> = names.iter().map(|n| n.to_lowercase()).collect();
+        lower.sort();
+        if lower.windows(2).any(|w| w[0] == w[1]) {
+            return Err(SkipReason::DuplicateName);
+        }
         let romm_m3u = names.iter().any(|n| lower_ext(n) == ".m3u");
         if !romm_m3u && m3u_lines(&names).is_none() {
             return Err(SkipReason::NoLaunchFile);
@@ -303,6 +309,20 @@ mod tests {
             choose(&multi("G"), Some(&f), Some(&exts(&[".m3u"]))),
             Err(SkipReason::BadName)
         );
+    }
+
+    #[test]
+    fn multi_duplicate_names() {
+        // `Disc 1/Track 01.bin` and `Disc 2/Track 01.bin` in RomM.
+        for names in [
+            ["Game.cue", "Track 01.bin", "Track 01.bin"],
+            ["Game.cue", "Track 01.bin", "TRACK 01.BIN"],
+        ] {
+            assert_eq!(
+                choose(&multi("G"), Some(&files(&names)), Some(&exts(&[".m3u"]))),
+                Err(SkipReason::DuplicateName)
+            );
+        }
     }
 
     #[test]

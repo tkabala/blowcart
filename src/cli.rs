@@ -430,6 +430,7 @@ fn print_summary(s: &Summary) {
             SkipReason::UnknownSystem => "system's extension list unreadable",
             SkipReason::NameCollision => "name collision",
             SkipReason::BadName => "bad file name",
+            SkipReason::DuplicateName => "two files with the same name",
         };
         println!("skipped ({why}): {n}");
     }

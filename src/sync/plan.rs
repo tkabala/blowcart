@@ -153,6 +153,10 @@ pub enum SkipReason {
     NoLaunchFile,
     /// The system's extension list couldn't be read.
     UnknownSystem,
+    /// Two of a multi-file game's files have the same name (ignoring case),
+    /// e.g. `Disc 1/Track 01.bin` and `Disc 2/Track 01.bin`: one folder
+    /// can't hold both.
+    DuplicateName,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

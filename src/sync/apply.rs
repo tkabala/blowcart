@@ -63,6 +63,9 @@ pub fn skip_warning(action: &Action) -> Option<String> {
             "{path}: skipped (name collision), another RomM game has the same file name"
         )),
         SkipReason::BadName => Some(format!("{path:?}: skipped, not a plain file name")),
+        SkipReason::DuplicateName => Some(format!(
+            "{path}: skipped, two of its files have the same name"
+        )),
     }
 }
 
