@@ -1,4 +1,5 @@
-//! The `blowcart` command line: `login`, `sync`, `status`, `launch`, `fetch`.
+//! The `blowcart` command line: `login`, `sync`, `status`, `doctor`, `launch`,
+//! `fetch`, `cache`.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -8,10 +9,11 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
 use crate::APP;
-use crate::config::{self, BaseUrl, Config, EsdeOverrides, RommConfig, SyncConfig};
+use crate::cache;
+use crate::config::{self, BaseUrl, Config, EsdeOverrides, RommConfig, SyncConfig, gib};
 use crate::esde::{mapping, paths, running, systems};
 use crate::romm::{Platform, Romm};
-use crate::state::{State, Status};
+use crate::state::{GameRow, State, Status};
 use crate::sync::{self, Action, RealFs, SkipReason, Summary};
 
 /// Exit code when ES-DE is running and the sync was put off (EX_TEMPFAIL).
@@ -66,6 +68,32 @@ enum Command {
         #[arg(required = true)]
         roms: Vec<PathBuf>,
     },
+    /// List downloaded games, oldest first; or pin, unpin, evict, trim.
+    Cache {
+        #[command(subcommand)]
+        action: Option<CacheCmd>,
+    },
+}
+
+#[derive(Subcommand)]
+enum CacheCmd {
+    /// Never evict this game.
+    Pin {
+        /// A RomM id or the game's path.
+        game: String,
+    },
+    /// Let this game be evicted again.
+    Unpin {
+        /// A RomM id or the game's path.
+        game: String,
+    },
+    /// Turn a downloaded game back into a placeholder now.
+    Evict {
+        /// A RomM id or the game's path.
+        game: String,
+    },
+    /// Evict the least recently played games until `cache.min_free` is free.
+    Trim,
 }
 
 pub fn run() -> i32 {
@@ -80,6 +108,7 @@ pub fn run() -> i32 {
         Command::Doctor => doctor_cmd(),
         Command::Launch { rom, cmd } => Ok(crate::launch::run(&rom, &cmd)),
         Command::Fetch { roms } => Ok(crate::launch::fetch_many(&roms)),
+        Command::Cache { action } => cache_cmd(action),
     };
     match result {
         Ok(code) => code,
@@ -174,6 +203,19 @@ fn esde_is_running() -> bool {
         return true;
     }
     running::esde_running()
+}
+
+/// Free space at `path`. Debug builds let tests fake it with
+/// `BLOWCART_TEST_FREE_SPACE=<bytes>`.
+fn free_space(path: &std::path::Path) -> u64 {
+    #[cfg(debug_assertions)]
+    if let Some(n) = std::env::var("BLOWCART_TEST_FREE_SPACE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        return n;
+    }
+    fs4::available_space(path).unwrap_or(u64::MAX)
 }
 
 fn sync_cmd(dry_run: bool, allow_mass_removal: bool) -> Result<i32> {
@@ -413,4 +455,121 @@ fn status() -> Result<()> {
         Err(e) => eprintln!("warning: can't list platforms: {e:#}"),
     }
     Ok(())
+}
+
+/// `sys/rel_path`, as the user sees the game under the ROM directory.
+fn shown(row: &GameRow) -> String {
+    format!("{}/{}", row.system, row.rel_path)
+}
+
+fn cache_cmd(action: Option<CacheCmd>) -> Result<i32> {
+    let path = config_path();
+    let cfg = match path.exists() {
+        true => Some(config::load(&path)?),
+        false => None,
+    };
+    let ov = cfg.as_ref().map(|c| c.esde.clone()).unwrap_or_default();
+    let min_free = cfg.map(|c| c.cache.min_free).unwrap_or_default().bytes;
+    let paths = paths::discover(&home(), &ov)?;
+    let mut state = State::open(&state_path())?;
+    match action {
+        None => {
+            println!(
+                "free: {} (min_free {})",
+                gib(free_space(&paths.roms_dir)),
+                gib(min_free)
+            );
+            for row in cache::listing(&state.all()?) {
+                let played = row.last_played.map_or("never".into(), cache::utc_date);
+                let flag = match (row.pinned, row.status) {
+                    (true, _) => "pinned",
+                    (false, Status::Orphaned) => "orphaned",
+                    _ => "",
+                };
+                println!(
+                    "{:>10}  {played:<10}  {flag:<8}  {}",
+                    gib(row.size),
+                    shown(row)
+                );
+            }
+            Ok(0)
+        }
+        Some(CacheCmd::Pin { game }) => set_pinned(&paths, &mut state, &game, true),
+        Some(CacheCmd::Unpin { game }) => set_pinned(&paths, &mut state, &game, false),
+        Some(CacheCmd::Evict { game }) => {
+            let row = cache::resolve(&state, &paths, &game)?;
+            match row.status {
+                Status::Local => cache::evict_local(&paths, &mut state, &row)?,
+                Status::Orphaned if esde_is_running() => {
+                    println!("deferred: ES-DE is running");
+                    return Ok(EXIT_DEFERRED);
+                }
+                Status::Orphaned => cache::evict_orphaned(&paths, &mut state, &row)?,
+                _ => bail!("{}: not downloaded by blowcart", shown(&row)),
+            }
+            println!("{}: evicted", shown(&row));
+            Ok(0)
+        }
+        Some(CacheCmd::Trim) => trim(&paths, &mut state, min_free),
+    }
+}
+
+fn set_pinned(
+    paths: &paths::EsdePaths,
+    state: &mut State,
+    game: &str,
+    pinned: bool,
+) -> Result<i32> {
+    let row = cache::resolve(state, paths, game)?;
+    state.set_pinned(row.rom_id, pinned)?;
+    let what = if pinned { "pinned" } else { "unpinned" };
+    println!("{}: {what}", shown(&row));
+    Ok(0)
+}
+
+/// `cache trim`: evicts toward `min_free`. Orphaned games wait while ES-DE
+/// runs; a floor out of reach is a warning, not a failure.
+fn trim(paths: &paths::EsdePaths, state: &mut State, min_free: u64) -> Result<i32> {
+    let free = free_space(&paths.roms_dir);
+    let rows: Vec<GameRow> = state
+        .all()?
+        .into_iter()
+        .filter(|r| !crate::fsutil::lock_held(paths, r.rom_id))
+        .collect();
+    let (ids, _) = cache::trim_plan(&rows, free, min_free);
+    let mut esde_up = None;
+    let mut freed = 0u64;
+    let mut failed = false;
+    let victims = ids
+        .iter()
+        .filter_map(|id| rows.iter().find(|r| r.rom_id == *id));
+    for row in victims {
+        let result = match row.status {
+            Status::Orphaned if *esde_up.get_or_insert_with(esde_is_running) => {
+                println!("{}: deferred: ES-DE is running", shown(row));
+                continue;
+            }
+            Status::Orphaned => cache::evict_orphaned(paths, state, row),
+            _ => cache::evict_local(paths, state, row),
+        };
+        match result {
+            Ok(()) => {
+                freed = freed.saturating_add(row.size);
+                println!("{}: evicted", shown(row));
+            }
+            Err(e) => {
+                eprintln!("error: {}: {e:#}", shown(row));
+                failed = true;
+            }
+        }
+    }
+    let free = free.saturating_add(freed);
+    if free < min_free {
+        eprintln!(
+            "warning: {} free after trimming, short of min_free {}",
+            gib(free),
+            gib(min_free)
+        );
+    }
+    Ok(i32::from(failed))
 }

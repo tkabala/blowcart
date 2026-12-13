@@ -3,8 +3,9 @@
 use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
+use std::path::Path;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 
 use crate::config::gib;
 use crate::esde::gamelist;
@@ -40,16 +41,16 @@ impl std::error::Error for Shortfall {}
 /// asked) `orphaned` ones; within each, by last played or else download time,
 /// never-touched first.
 fn candidates(rows: &[GameRow], protect: Option<u64>, include_orphaned: bool) -> Vec<&GameRow> {
-    let class = |r: &GameRow| match r.status {
-        Status::Local => Some(0),
-        Status::Orphaned if include_orphaned => Some(1),
-        _ => None,
+    let evictable = |r: &GameRow| match r.status {
+        Status::Local => true,
+        Status::Orphaned => include_orphaned,
+        _ => false,
     };
     let mut c: Vec<&GameRow> = rows
         .iter()
-        .filter(|r| !r.pinned && Some(r.rom_id) != protect && class(r).is_some())
+        .filter(|r| !r.pinned && Some(r.rom_id) != protect && evictable(r))
         .collect();
-    c.sort_by_key(|r| (class(r), r.last_played.or(r.local_since), r.rom_id));
+    c.sort_by_key(|r| order_key(r));
     c
 }
 
@@ -66,6 +67,62 @@ fn take_until(cands: &[&GameRow], free: u64, goal: u128) -> (Vec<u64>, bool, u12
         picked.push(r.rom_id);
     }
     (picked, have >= goal, have)
+}
+
+/// The games `blowcart cache` lists, in eviction order: `local` then
+/// `orphaned`, pinned ones included.
+pub fn listing(rows: &[GameRow]) -> Vec<&GameRow> {
+    let mut l: Vec<&GameRow> = rows
+        .iter()
+        .filter(|r| matches!(r.status, Status::Local | Status::Orphaned))
+        .collect();
+    l.sort_by_key(|r| order_key(r));
+    l
+}
+
+fn order_key(r: &GameRow) -> (bool, Option<i64>, u64) {
+    (
+        r.status == Status::Orphaned,
+        r.last_played.or(r.local_since),
+        r.rom_id,
+    )
+}
+
+/// The game `arg` names: a RomM id when it is all digits, else a path (a
+/// folder game's inner file counts). A relative path is tried from the
+/// current directory, then from the ROM directory.
+pub fn resolve(state: &State, paths: &EsdePaths, arg: &str) -> Result<GameRow> {
+    let found = if !arg.is_empty() && arg.bytes().all(|b| b.is_ascii_digit()) {
+        match arg.parse() {
+            Ok(id) => state.by_rom_id(id)?,
+            Err(_) => None,
+        }
+    } else {
+        let p = Path::new(arg);
+        let mut tries = vec![std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())];
+        if p.is_relative() {
+            tries.push(paths.roms_dir.join(p));
+        }
+        tries
+            .iter()
+            .find_map(|p| crate::launch::row_for_path(state, paths, p))
+    };
+    found.ok_or_else(|| anyhow!("no blowcart game at {arg}"))
+}
+
+/// `YYYY-MM-DD` in UTC for unix seconds.
+pub fn utc_date(secs: i64) -> String {
+    // Howard Hinnant's civil_from_days.
+    let z = secs.div_euclid(86_400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
 }
 
 /// Picks the games to evict so a download of `needed` bytes leaves `min_free`
@@ -145,16 +202,19 @@ pub fn evict_orphaned(paths: &EsdePaths, state: &mut State, row: &GameRow) -> Re
     else {
         bail!("{} is in use", row.rel_path);
     };
-    delete_game(&paths.system_dir(&row.system).join(&row.rel_path))?;
-
+    // Prepare the gamelist first: one we can't parse leaves the game whole.
     let list = paths.gamelist(&row.system);
-    match fs::read_to_string(&list) {
-        Ok(text) => {
-            let merged = gamelist::merge(Some(&text), &[], std::slice::from_ref(&row.rel_path))?;
-            fsutil::write_atomic(&list, merged.as_bytes())?;
-        }
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
+    let merged = match fs::read_to_string(&list) {
+        Ok(text) => Some(
+            gamelist::merge(Some(&text), &[], std::slice::from_ref(&row.rel_path))
+                .with_context(|| format!("{}", list.display()))?,
+        ),
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
         Err(e) => return Err(e).with_context(|| format!("reading {}", list.display())),
+    };
+    delete_game(&paths.system_dir(&row.system).join(&row.rel_path))?;
+    if let Some(merged) = merged {
+        fsutil::write_atomic(&list, merged.as_bytes())?;
     }
     remove_covers(paths, &row.system, &row.rel_path, None);
     remove_manifest(state, row.rom_id)?;
@@ -162,7 +222,7 @@ pub fn evict_orphaned(paths: &EsdePaths, state: &mut State, row: &GameRow) -> Re
 }
 
 /// Removes a file, or a folder with everything in it. Already gone is fine.
-fn delete_game(path: &std::path::Path) -> Result<()> {
+fn delete_game(path: &Path) -> Result<()> {
     let gone = match fs::symlink_metadata(path) {
         Ok(m) if m.is_dir() => fs::remove_dir_all(path),
         Ok(_) => fs::remove_file(path),
@@ -317,5 +377,12 @@ mod tests {
         let (ids, short) = trim_plan(&rows, 0, 10);
         assert_eq!(ids, [1]);
         assert_eq!(short, None);
+    }
+
+    #[test]
+    fn utc_dates() {
+        assert_eq!(utc_date(0), "1970-01-01");
+        assert_eq!(utc_date(1_796_083_200 + 86_399), "2026-12-01");
+        assert_eq!(utc_date(951_782_400), "2000-02-29");
     }
 }

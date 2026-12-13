@@ -487,3 +487,259 @@ fn deferred_sync_still_repairs_wrapper() {
     let xml = fs::read_to_string(custom_file(&e)).unwrap();
     assert!(xml.contains(" launch %ROM% -- "), "{xml}");
 }
+
+// ---- blowcart cache ----
+
+const GIB: u64 = 1 << 30;
+
+/// A home with a config, and these games in state. Local and orphaned games
+/// get a real file (or folder for `m3u-dir`), remote ones a placeholder.
+fn cache_env(games: &[blowcart::state::GameRow]) -> Env {
+    use blowcart::placeholder::{self, Placeholder};
+    use blowcart::state::{Layout, Status};
+    let e = env(Some(""));
+    let roms = e.home.path().join("Emulation/roms");
+    let mut st = state_of(&e);
+    for g in games {
+        let path = roms.join(&g.system).join(&g.rel_path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        match (g.status, g.layout) {
+            (Status::Remote, _) => placeholder::write(
+                &path,
+                &Placeholder {
+                    rom_id: g.rom_id,
+                    sha1: g.sha1.clone(),
+                    size: g.size,
+                },
+            )
+            .unwrap(),
+            (_, Layout::M3uDir) => {
+                fs::create_dir_all(&path).unwrap();
+                fs::write(path.join(&g.rel_path), "Game (Disc 1).chd\n").unwrap();
+                fs::write(path.join("Game (Disc 1).chd"), "disc").unwrap();
+            }
+            _ => fs::write(&path, "real").unwrap(),
+        }
+        st.upsert(g).unwrap();
+    }
+    e
+}
+
+fn game(id: u64, rel: &str, status: blowcart::state::Status) -> blowcart::state::GameRow {
+    let (system, rel) = rel.split_once('/').unwrap();
+    blowcart::state::GameRow {
+        rom_id: id,
+        system: system.into(),
+        rel_path: rel.into(),
+        sha1: None,
+        size: GIB,
+        status,
+        pinned: false,
+        last_played: None,
+        layout: blowcart::state::Layout::File,
+        local_since: None,
+    }
+}
+
+fn gamelist_path(e: &Env, system: &str) -> std::path::PathBuf {
+    e.home
+        .path()
+        .join(format!("ES-DE/gamelists/{system}/gamelist.xml"))
+}
+
+fn write_gamelist(e: &Env, system: &str, xml: &str) {
+    let p = gamelist_path(e, system);
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    fs::write(p, xml).unwrap();
+}
+
+#[test]
+fn cache_lists_in_eviction_order() {
+    use blowcart::state::{Layout, Status};
+    // 2026-12-01 and 2026-11-02, UTC noon.
+    let (dec1, nov2) = (1_796_083_200 + 43_200, 1_793_577_600 + 43_200);
+    let mut ff7 = game(1, "psx/Final Fantasy VII (USA).m3u", Status::Local);
+    ff7.size = 4_402_341_478; // 4.1 GiB
+    ff7.pinned = true;
+    ff7.last_played = Some(dec1);
+    ff7.layout = Layout::M3uDir;
+    let mut some = game(2, "gba/Some Game.gba", Status::Local);
+    some.size = 751_619_276; // 0.7 GiB
+    some.local_since = Some(dec1 + 86_400);
+    let mut gone = game(3, "snes/Gone.sfc", Status::Orphaned);
+    gone.last_played = Some(nov2);
+    let e = cache_env(&[
+        gone,
+        some,
+        ff7,
+        game(4, "snes/Remote.sfc", Status::Remote),
+        game(5, "snes/Mine.sfc", Status::LinkedLocal),
+    ]);
+    let o = cmd(&e)
+        .arg("cache")
+        .env("BLOWCART_TEST_FREE_SPACE", (31 * GIB + GIB / 5).to_string())
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(
+        stdout(&o),
+        "free: 31.2 GiB (min_free 20.0 GiB)\n\
+         \x20  4.1 GiB  2026-12-01  pinned    psx/Final Fantasy VII (USA).m3u\n\
+         \x20  0.7 GiB  never                 gba/Some Game.gba\n\
+         \x20  1.0 GiB  2026-11-02  orphaned  snes/Gone.sfc\n"
+    );
+}
+
+#[test]
+fn pin_by_path_and_unpin_by_id() {
+    use blowcart::state::Status;
+    let e = cache_env(&[game(7, "snes/Pin Me.sfc", Status::Local)]);
+    let rom = e.home.path().join("Emulation/roms/snes/Pin Me.sfc");
+    let o = cmd(&e).args(["cache", "pin"]).arg(&rom).output().unwrap();
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(state_of(&e).by_rom_id(7).unwrap().unwrap().pinned);
+    let o = cmd(&e).args(["cache", "unpin", "7"]).output().unwrap();
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(!state_of(&e).by_rom_id(7).unwrap().unwrap().pinned);
+
+    let o = cmd(&e)
+        .args(["cache", "pin", "/nope.sfc"])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        stderr(&o).contains("no blowcart game at /nope.sfc"),
+        "{}",
+        stderr(&o)
+    );
+}
+
+#[test]
+fn evict_local_by_inner_path() {
+    use blowcart::placeholder;
+    use blowcart::state::{Layout, Status};
+    let mut g = game(9, "psx/Game.m3u", Status::Local);
+    g.layout = Layout::M3uDir;
+    g.sha1 = Some("ab".repeat(20));
+    let e = cache_env(&[g]);
+    let list = "<?xml version=\"1.0\"?>\n<gameList>\n\t<game>\n\t\t<path>./Game.m3u</path>\n\t\t<favorite>true</favorite>\n\t</game>\n</gameList>\n";
+    write_gamelist(&e, "psx", list);
+    let dir = e.home.path().join("Emulation/roms/psx/Game.m3u");
+    let o = cmd(&e)
+        .args(["cache", "evict"])
+        .arg(dir.join("Game.m3u"))
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", stderr(&o));
+    let ph = placeholder::read(&dir).unwrap().expect("placeholder back");
+    assert_eq!(ph.rom_id, 9);
+    assert_eq!(fs::read_to_string(gamelist_path(&e, "psx")).unwrap(), list);
+    assert_eq!(
+        state_of(&e).by_rom_id(9).unwrap().unwrap().status,
+        Status::Remote
+    );
+}
+
+#[test]
+fn evict_linked_refused() {
+    use blowcart::state::Status;
+    let e = cache_env(&[game(5, "snes/Mine.sfc", Status::LinkedLocal)]);
+    let o = cmd(&e).args(["cache", "evict", "5"]).output().unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        stderr(&o).contains("not downloaded by blowcart"),
+        "{}",
+        stderr(&o)
+    );
+    assert_eq!(
+        fs::read(e.home.path().join("Emulation/roms/snes/Mine.sfc")).unwrap(),
+        b"real"
+    );
+}
+
+const GONE_LIST: &str = "<?xml version=\"1.0\"?>\n<gameList>\n\t<game>\n\t\t<path>./Gone.sfc</path>\n\t</game>\n\t<game>\n\t\t<path>./Kept.sfc</path>\n\t</game>\n</gameList>\n";
+
+#[test]
+fn evict_orphaned_removes_entry() {
+    use blowcart::state::Status;
+    let e = cache_env(&[game(3, "snes/Gone.sfc", Status::Orphaned)]);
+    write_gamelist(&e, "snes", GONE_LIST);
+    let o = cmd(&e).args(["cache", "evict", "3"]).output().unwrap();
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(!e.home.path().join("Emulation/roms/snes/Gone.sfc").exists());
+    let list = fs::read_to_string(gamelist_path(&e, "snes")).unwrap();
+    assert!(!list.contains("Gone.sfc"), "{list}");
+    assert!(list.contains("./Kept.sfc"), "{list}");
+    assert!(state_of(&e).by_rom_id(3).unwrap().is_none());
+}
+
+#[test]
+fn evict_orphaned_keeps_file_when_gamelist_is_bad() {
+    use blowcart::state::Status;
+    let e = cache_env(&[game(3, "snes/Gone.sfc", Status::Orphaned)]);
+    write_gamelist(&e, "snes", "<gameList><game>");
+    let o = cmd(&e).args(["cache", "evict", "3"]).output().unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    assert!(e.home.path().join("Emulation/roms/snes/Gone.sfc").exists());
+    assert!(state_of(&e).by_rom_id(3).unwrap().is_some());
+}
+
+#[test]
+fn evict_orphaned_defers_while_esde_runs() {
+    use blowcart::state::Status;
+    let e = cache_env(&[game(3, "snes/Gone.sfc", Status::Orphaned)]);
+    write_gamelist(&e, "snes", GONE_LIST);
+    let o = cmd(&e)
+        .args(["cache", "evict", "3"])
+        .env("BLOWCART_TEST_ESDE_RUNNING", "1")
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(75));
+    assert!(
+        stdout(&o).contains("deferred: ES-DE is running"),
+        "{}",
+        stdout(&o)
+    );
+    assert_eq!(
+        fs::read(e.home.path().join("Emulation/roms/snes/Gone.sfc")).unwrap(),
+        b"real"
+    );
+    assert_eq!(
+        fs::read_to_string(gamelist_path(&e, "snes")).unwrap(),
+        GONE_LIST
+    );
+    assert!(state_of(&e).by_rom_id(3).unwrap().is_some());
+}
+
+#[test]
+fn trim_reports_shortfall() {
+    use blowcart::state::Status;
+    let mut old = game(1, "snes/Old.sfc", Status::Local);
+    old.last_played = Some(1);
+    let mut gone = game(3, "snes/Gone.sfc", Status::Orphaned);
+    gone.last_played = Some(2);
+    let e = cache_env(&[old, gone]);
+    write_gamelist(&e, "snes", GONE_LIST);
+    // 1 GiB free, floor 20 GiB: both games go and it's still short.
+    let o = cmd(&e)
+        .args(["cache", "trim"])
+        .env("BLOWCART_TEST_FREE_SPACE", GIB.to_string())
+        .env("BLOWCART_TEST_ESDE_RUNNING", "1")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(
+        stdout(&o).contains("snes/Gone.sfc: deferred: ES-DE is running"),
+        "{}",
+        stdout(&o)
+    );
+    assert!(stderr(&o).contains("warning: "), "{}", stderr(&o));
+    assert!(stderr(&o).contains("2.0 GiB free"), "{}", stderr(&o));
+    let st = state_of(&e);
+    assert_eq!(st.by_rom_id(1).unwrap().unwrap().status, Status::Remote);
+    assert_eq!(st.by_rom_id(3).unwrap().unwrap().status, Status::Orphaned);
+    assert_eq!(
+        fs::read_to_string(gamelist_path(&e, "snes")).unwrap(),
+        GONE_LIST
+    );
+}
