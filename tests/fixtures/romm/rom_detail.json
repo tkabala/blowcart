@@ -1,0 +1,107 @@
+[
+  {
+    "id": 5624,
+    "platform_id": 1,
+    "fs_name": "Game & Co",
+    "has_multiple_files": true,
+    "has_nested_single_file": false,
+    "fs_size_bytes": 1741,
+    "files": [
+      {
+        "id": 9001,
+        "rom_id": 5624,
+        "file_name": "Game & Co (Disc 1).cue",
+        "file_path": "/roms/x/5624",
+        "file_size_bytes": 120,
+        "full_path": "/roms/x/5624/Game & Co (Disc 1).cue",
+        "is_top_level": true,
+        "sha1_hash": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "crc_hash": null,
+        "md5_hash": null,
+        "category": null,
+        "archive_members": null
+      },
+      {
+        "id": 9002,
+        "rom_id": 5624,
+        "file_name": "Game & Co (Disc 1).bin",
+        "file_path": "/roms/x/5624",
+        "file_size_bytes": 700,
+        "full_path": "/roms/x/5624/Game & Co (Disc 1).bin",
+        "is_top_level": true,
+        "sha1_hash": "a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2",
+        "crc_hash": null,
+        "md5_hash": null,
+        "category": null,
+        "archive_members": null
+      },
+      {
+        "id": 9003,
+        "rom_id": 5624,
+        "file_name": "Game & Co (Disc 2).cue",
+        "file_path": "/roms/x/5624",
+        "file_size_bytes": 121,
+        "full_path": "/roms/x/5624/Game & Co (Disc 2).cue",
+        "is_top_level": true,
+        "sha1_hash": "a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3",
+        "crc_hash": null,
+        "md5_hash": null,
+        "category": null,
+        "archive_members": null
+      },
+      {
+        "id": 9004,
+        "rom_id": 5624,
+        "file_name": "Game & Co (Disc 2).bin",
+        "file_path": "/roms/x/5624",
+        "file_size_bytes": 800,
+        "full_path": "/roms/x/5624/Game & Co (Disc 2).bin",
+        "is_top_level": true,
+        "sha1_hash": "a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4",
+        "crc_hash": null,
+        "md5_hash": null,
+        "category": null,
+        "archive_members": null
+      }
+    ]
+  },
+  {
+    "id": 77,
+    "platform_id": 1,
+    "fs_name": "Pack.zip",
+    "has_multiple_files": false,
+    "has_nested_single_file": false,
+    "fs_size_bytes": 500,
+    "files": [
+      {
+        "id": 9100,
+        "rom_id": 77,
+        "file_name": "Pack.zip",
+        "file_path": "/roms/x/77",
+        "file_size_bytes": 500,
+        "full_path": "/roms/x/77/Pack.zip",
+        "is_top_level": true,
+        "sha1_hash": "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+        "crc_hash": null,
+        "md5_hash": null,
+        "category": null,
+        "archive_members": [
+          {
+            "name": "Pack.cue",
+            "size": 90,
+            "crc_hash": null,
+            "md5_hash": null,
+            "sha1_hash": "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1"
+          },
+          {
+            "name": "Pack.bin",
+            "size": 900,
+            "crc_hash": null,
+            "md5_hash": null,
+            "sha1_hash": null
+          }
+        ]
+      }
+    ]
+  }
+]

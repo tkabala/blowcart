@@ -32,6 +32,25 @@ pub struct Rom {
     pub metadatum: Option<RomMetadatum>,
 }
 
+/// One file of a game (`RomFileSchema`).
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct RomFile {
+    pub id: u64,
+    pub file_name: String,
+    pub file_size_bytes: u64,
+    pub sha1_hash: Option<String>,
+    /// Members of a zip, when RomM has listed them.
+    #[serde(default)]
+    pub archive_members: Option<Vec<ArchiveMember>>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct ArchiveMember {
+    pub name: String,
+    pub size: u64,
+    pub sha1_hash: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 pub struct RomMetadatum {
     #[serde(default)]
@@ -54,4 +73,10 @@ pub(crate) struct Page<T> {
 #[derive(Debug, Deserialize)]
 pub(crate) struct TokenExchange {
     pub raw_token: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct RomDetail {
+    #[serde(default)]
+    pub files: Vec<RomFile>,
 }

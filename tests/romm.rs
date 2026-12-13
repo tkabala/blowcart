@@ -359,3 +359,74 @@ fn download_stall_errors_and_keeps_partial() {
     assert_eq!(std::fs::read(&dest).unwrap(), b"abcde");
     h.join().unwrap();
 }
+
+// ---- file list and per-file download ----
+
+const ROM_DETAIL: &str = include_str!("fixtures/romm/rom_detail.json");
+
+fn detail(i: usize) -> String {
+    let v: serde_json::Value = serde_json::from_str(ROM_DETAIL).unwrap();
+    v[i].to_string()
+}
+
+#[test]
+fn rom_files_parses_detail() {
+    let mut server = mockito::Server::new();
+    let m = server
+        .mock("GET", "/api/roms/5624")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(detail(0))
+        .create();
+    let files = client(&server, Some("tok")).rom_files(5624).unwrap();
+    assert_eq!(files.len(), 4);
+    assert_eq!(files[1].id, 9002);
+    assert_eq!(files[1].file_name, "Game & Co (Disc 1).bin");
+    assert_eq!(files[1].file_size_bytes, 700);
+    assert!(files[1].sha1_hash.is_some());
+    assert_eq!(files[1].archive_members, None);
+    m.assert();
+}
+
+#[test]
+fn rom_files_archive_members() {
+    let mut server = mockito::Server::new();
+    server
+        .mock("GET", "/api/roms/77")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(detail(1))
+        .create();
+    let files = client(&server, None).rom_files(77).unwrap();
+    assert_eq!(files.len(), 1);
+    let members = files[0].archive_members.as_ref().unwrap();
+    assert_eq!(members.len(), 2);
+    assert_eq!(members[0].name, "Pack.cue");
+    assert_eq!(members[1].sha1_hash, None);
+}
+
+#[test]
+fn download_file_uses_file_id() {
+    let mut server = mockito::Server::new();
+    let m = server
+        .mock(
+            "GET",
+            "/api/roms/9002/files/content/Game%20%26%20Co%20(Disc%201).bin",
+        )
+        .match_header("range", "bytes=5-")
+        .with_status(206)
+        .with_header("content-range", "bytes 5-9/10")
+        .with_body("56789")
+        .create();
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("x.bin");
+    std::fs::write(&dest, b"01234").unwrap();
+    let r = client(&server, None)
+        .download_file(9002, "Game & Co (Disc 1).bin", &dest, &mut |_, _| {
+            Flow::Continue
+        })
+        .unwrap();
+    assert!(matches!(r, Download::Complete));
+    assert_eq!(std::fs::read(&dest).unwrap(), b"0123456789");
+    m.assert();
+}

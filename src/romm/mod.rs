@@ -14,8 +14,8 @@ use serde::de::DeserializeOwned;
 
 use crate::APP;
 use crate::config::BaseUrl;
-use types::{Page, TokenExchange};
-pub use types::{Platform, Rom, RomMetadatum};
+pub use types::{ArchiveMember, Platform, Rom, RomFile, RomMetadatum};
+use types::{Page, RomDetail, TokenExchange};
 
 const DEFAULT_PAGE_SIZE: u64 = 500;
 const DOWNLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(60);
@@ -161,6 +161,28 @@ impl Romm {
         Ok(resp.bytes()?.to_vec())
     }
 
+    /// The files of one game (`GET /api/roms/{id}`).
+    pub fn rom_files(&self, rom_id: u64) -> Result<Vec<RomFile>> {
+        let d: RomDetail = self.json(self.get(&format!("/api/roms/{rom_id}")), "game details")?;
+        Ok(d.files)
+    }
+
+    /// Downloads one file of a multi-file game by the file's own id; same
+    /// resume behaviour as `download`.
+    pub fn download_file(
+        &self,
+        file_id: u64,
+        file_name: &str,
+        dest: &Path,
+        on_progress: &mut dyn FnMut(u64, Option<u64>) -> Flow,
+    ) -> Result<Download> {
+        let url = self.base.join(&format!(
+            "/api/roms/{file_id}/files/content/{}",
+            encode_segment(file_name)
+        ));
+        self.download_url(url, dest, on_progress)
+    }
+
     /// Downloads a ROM file into `dest`, appending when `dest` already exists
     /// (resume via `Range`). The callback gets `(bytes in dest, total if known)`.
     pub fn download(
@@ -177,6 +199,15 @@ impl Romm {
                 encode_segment(file_name)
             ))
         );
+        self.download_url(url, dest, on_progress)
+    }
+
+    fn download_url(
+        &self,
+        url: String,
+        dest: &Path,
+        on_progress: &mut dyn FnMut(u64, Option<u64>) -> Flow,
+    ) -> Result<Download> {
         let have = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
         let mut req = self.auth(self.dl_http.get(url));
         if have > 0 {
