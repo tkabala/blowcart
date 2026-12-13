@@ -290,8 +290,9 @@ fn fetch_file(
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("");
-    let sha1 = job.ph.sha1.as_deref().filter(|_| !hashed_by_content(name));
-    if !download_verified(job, part, get, 0, sha1, progress, begin)? {
+    let (size, sha1) = (job.ph.size, job.ph.sha1.as_deref());
+    let check = |p: &Path| verify_named(p, name, size, sha1);
+    if !download_verified(job, part, get, 0, &check, progress, begin)? {
         return Ok(Fetched::Cancelled);
     }
     let (ph, rom_path) = (job.ph, job.rom_path);
@@ -305,15 +306,14 @@ fn fetch_file(
 }
 
 /// Downloads the placeholder's one file into `part` (resuming it) and checks
-/// it against the placeholder's size and `sha1`, retrying once. False when
-/// the user cancelled. `extra` is further space the game needs once the
-/// download is done.
+/// it with `check`, retrying once. False when the user cancelled. `extra` is
+/// further space the game needs once the download is done.
 fn download_verified(
     job: &Job,
     part: &Path,
     get: &Get,
     extra: u64,
-    sha1: Option<&str>,
+    check: &dyn Fn(&Path) -> Result<()>,
     progress: &mut dyn Progress,
     begin: &mut Begin,
 ) -> Result<bool> {
@@ -331,7 +331,7 @@ fn download_verified(
             return Ok(false);
         }
         progress.stage("verifying");
-        match verify(part, ph.size, sha1) {
+        match check(part) {
             Ok(()) => {
                 last_err = None;
                 break;
@@ -374,9 +374,12 @@ fn fetch_unpack(
         unpacked,
     } = *unpack;
     // RomM's hash of a zip covers its contents, not the zip: only the size is
-    // checked here; the zip's CRCs check the members on unpack, and a single
-    // member is checked against the game's SHA-1 below.
-    if !download_verified(job, part, get, unpacked, None, progress, begin)? {
+    // checked here; the zip's CRCs check the members on unpack (a zip that
+    // fails them is deleted), and a single member is checked against the
+    // game's SHA-1 below.
+    let size = job.ph.size;
+    let check = |p: &Path| verify(p, size, None);
+    if !download_verified(job, part, get, unpacked, &check, progress, begin)? {
         return Ok(Fetched::Cancelled);
     }
     progress.stage("unpacking");
@@ -557,11 +560,7 @@ fn fetch_dir(
                 return Ok(Fetched::Cancelled);
             }
             progress.stage("verifying");
-            let sha1 = f
-                .sha1_hash
-                .as_deref()
-                .filter(|_| !hashed_by_content(&f.file_name));
-            match verify(&part, size, sha1) {
+            match verify_named(&part, &f.file_name, size, f.sha1_hash.as_deref()) {
                 Ok(()) => {
                     last_err = None;
                     break;
@@ -648,6 +647,20 @@ fn prepare_stage(stage: &Path, ph: &Placeholder, files: &[RomFile]) -> Result<()
 /// rewritten it for a changed game, which this download no longer matches).
 fn still_ours(rom_path: &Path, ph: &Placeholder) -> bool {
     matches!(placeholder::read(rom_path), Ok(Some(p)) if p == *ph)
+}
+
+/// The downloaded file `path`, named `name` in the game, has `size` bytes
+/// and RomM's `sha1` for it. RomM hashes an archive by what is inside it,
+/// so an archive is checked by size, and a zip also by its CRCs.
+pub(crate) fn verify_named(path: &Path, name: &str, size: u64, sha1: Option<&str>) -> Result<()> {
+    if !hashed_by_content(name) {
+        return verify(path, size, sha1);
+    }
+    verify(path, size, None)?;
+    if layout::lower_ext(name) == ".zip" {
+        unzip::check(path)?;
+    }
+    Ok(())
 }
 
 /// `part` has `size` bytes and, when given, that SHA-1.

@@ -1218,3 +1218,148 @@ fn dir_fetch_resumes_after_swap_stopped_at_step_1() {
     let m = manifest::read(&e.state.manifest_path(7)).unwrap().unwrap();
     assert_eq!(m.files.len(), 5);
 }
+
+// ---- zips checked by their CRCs ----
+
+/// A zip of `members` stored uncompressed, so each body is in it verbatim.
+fn stored_zip_of(members: &[(&str, &[u8])]) -> Vec<u8> {
+    use std::io::Write;
+    let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let o =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for (name, body) in members {
+        w.start_file(*name, o).unwrap();
+        w.write_all(body).unwrap();
+    }
+    w.finish().unwrap().into_inner()
+}
+
+/// `zip` with the first `from` replaced by `to`: same size, bad CRC.
+fn garbled(zip: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+    let i = zip.windows(from.len()).position(|w| w == from).unwrap();
+    let mut z = zip.to_vec();
+    z[i..i + to.len()].copy_from_slice(to);
+    z
+}
+
+const ISO: &[u8] = b"ISO-DATA-ISO-DATA-ISO-DATA";
+
+#[test]
+fn unpack_bad_crc_drops_zip_and_next_launch_succeeds() {
+    let mut server = mockito::Server::new();
+    let good = stored_zip_of(&[("Game.iso", ISO)]);
+    let bad = garbled(&good, b"ISO-DATA", b"XSO-DATA");
+    let (mut e, m) = unpack_game(&mut server, "Game.iso", good.clone());
+    m.remove();
+    let files = [RF {
+        id: 9200,
+        name: "Game.zip",
+        body: bad,
+    }];
+    let bad_mock = mock_file(&mut server, &files[0]);
+    let mut p = Fake::new();
+    let err = fetch(&e.paths, &mut e.state, &client(&server), &e.rom, 0, &mut p).unwrap_err();
+    assert!(format!("{err:#}").contains("Game.iso"), "{err:#}");
+    assert_eq!(tmp_leftovers(&e), Vec::<String>::new());
+    assert!(placeholder::read(&e.rom).unwrap().is_some());
+    assert_eq!(status(&e), Status::Remote);
+
+    bad_mock.remove();
+    let files = [RF {
+        id: 9200,
+        name: "Game.zip",
+        body: good,
+    }];
+    let good_mock = mock_file(&mut server, &files[0]);
+    let r = fetch(&e.paths, &mut e.state, &client(&server), &e.rom, 0, &mut p).unwrap();
+    assert!(matches!(r, Fetched::Ready(_)), "{r:?}");
+    assert_eq!(fs::read(&e.rom).unwrap(), ISO);
+    good_mock.assert();
+}
+
+#[test]
+fn file_zip_with_bad_crc_is_rejected() {
+    let mut server = mockito::Server::new();
+    let good = stored_zip_of(&[("Game.nes", b"NES-DATA-NES-DATA")]);
+    let bad = garbled(&good, b"NES-DATA", b"XES-DATA");
+    let files = vec![RF {
+        id: 9200,
+        name: "Game.zip",
+        body: good,
+    }];
+    let m = server
+        .mock("GET", "/api/roms/7/content/Game.zip")
+        .match_query(mockito::Matcher::Any)
+        .with_status(200)
+        .with_body(&bad)
+        .expect(2)
+        .create();
+    let mut e = setup_layout("nes", "Game.zip", Layout::File, &files);
+    set_game_sha1(&mut e, &sha1_hex(b"NES-DATA-NES-DATA"));
+    let mut p = Fake::new();
+    let err = fetch(&e.paths, &mut e.state, &client(&server), &e.rom, 0, &mut p).unwrap_err();
+    assert!(format!("{err:#}").contains("corrupt"), "{err:#}");
+    m.assert();
+    assert_eq!(tmp_leftovers(&e), Vec::<String>::new());
+    assert!(placeholder::read(&e.rom).unwrap().is_some());
+    assert_eq!(status(&e), Status::Remote);
+}
+
+/// A two-file psx game whose second file is a zip RomM hashes by contents.
+fn game_with_zip(
+    server: &mut mockito::Server,
+    zip: Vec<u8>,
+    served: Vec<u8>,
+) -> (Env, mockito::Mock) {
+    let files = vec![
+        rf(9001, "Game.cue", b"FILE \"Game.bin\" BINARY\n"),
+        RF {
+            id: 9002,
+            name: "Extras.zip",
+            body: zip,
+        },
+    ];
+    let mut detail: serde_json::Value = serde_json::from_str(&detail_json(&files)).unwrap();
+    detail["files"][1]["sha1_hash"] = sha1_hex(b"what is inside").into();
+    server
+        .mock("GET", "/api/roms/7")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(detail.to_string())
+        .create();
+    mock_file(server, &files[0]);
+    let m = server
+        .mock("GET", file_url(&files[1]).as_str())
+        .with_status(200)
+        .with_body(served)
+        .create();
+    (psx_game(&files), m)
+}
+
+#[test]
+fn dir_fetch_checks_zip_by_crc_not_sha1() {
+    let mut server = mockito::Server::new();
+    let zip = stored_zip_of(&[("manual.pdf", b"PDF-DATA-PDF-DATA")]);
+    let (mut e, m) = game_with_zip(&mut server, zip.clone(), zip.clone());
+    let mut p = Fake::new();
+    let r = fetch(&e.paths, &mut e.state, &client(&server), &e.rom, 0, &mut p).unwrap();
+    assert!(matches!(r, Fetched::Ready(_)), "{r:?}");
+    assert_eq!(fs::read(e.rom.join("Extras.zip")).unwrap(), zip);
+    m.assert();
+}
+
+#[test]
+fn dir_fetch_rejects_zip_with_bad_crc() {
+    let mut server = mockito::Server::new();
+    let zip = stored_zip_of(&[("manual.pdf", b"PDF-DATA-PDF-DATA")]);
+    let bad = garbled(&zip, b"PDF-DATA", b"XDF-DATA");
+    let (mut e, m) = game_with_zip(&mut server, zip, bad);
+    let m = m.expect(2);
+    let mut p = Fake::new();
+    let err = fetch(&e.paths, &mut e.state, &client(&server), &e.rom, 0, &mut p).unwrap_err();
+    assert!(format!("{err:#}").contains("Extras.zip"), "{err:#}");
+    m.assert();
+    assert!(!e.paths.stage_dir(7).join("Extras.zip.part").exists());
+    assert!(!e.paths.stage_dir(7).join("Extras.zip").exists());
+    assert_eq!(status(&e), Status::Remote);
+}

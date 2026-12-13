@@ -3,10 +3,10 @@
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use zip::ZipArchive;
 use zip::result::ZipError;
 
@@ -100,17 +100,106 @@ fn extract_inner(zip: &Path, into: &Path) -> Result<Vec<String>> {
         }
         let mut entry = archive.by_index(i).map_err(bad_archive)?;
         // `create_new`: a duplicate entry never overwrites another.
-        let mut out = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&dest)
-            .with_context(|| format!("creating {}", dest.display()))?;
-        io::copy(&mut entry, &mut out).with_context(|| format!("unpacking {rel}"))?;
+        let mut out = match OpenOptions::new().write(true).create_new(true).open(&dest) {
+            Ok(f) => f,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                return Err(Unextractable(format!(
+                    "zip entry {rel:?} is there twice: refusing to unpack"
+                ))
+                .into());
+            }
+            Err(e) => return Err(e).with_context(|| format!("creating {}", dest.display())),
+        };
+        match copy_entry(&mut entry, &mut out) {
+            Ok(()) => {}
+            // Downloading the same zip again won't help.
+            Err(CopyError::Read(e)) if corrupt(&e) || e.kind() == ErrorKind::Unsupported => {
+                return Err(
+                    Unextractable(format!("zip entry {rel:?} can't be unpacked: {e}")).into(),
+                );
+            }
+            Err(CopyError::Read(e) | CopyError::Write(e)) => {
+                return Err(e).with_context(|| format!("unpacking {rel}"));
+            }
+        }
         out.sync_all()
             .with_context(|| format!("writing {}", dest.display()))?;
         written.push(rel);
     }
     Ok(written)
+}
+
+/// A read error from inside an entry that says its data is broken: a CRC
+/// mismatch (`InvalidData`), a corrupt deflate stream (`InvalidInput`) or
+/// data cut short. Downloading the same bytes again won't fix it.
+fn corrupt(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        ErrorKind::InvalidData | ErrorKind::InvalidInput | ErrorKind::UnexpectedEof
+    )
+}
+
+/// Why copying an entry's data stopped.
+enum CopyError {
+    /// Reading the entry (its data, or a compression method this build lacks).
+    Read(io::Error),
+    Write(io::Error),
+}
+
+/// Copies an entry's data to `out`.
+fn copy_entry(entry: &mut impl Read, out: &mut impl Write) -> Result<(), CopyError> {
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = match entry.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(CopyError::Read(e)),
+        };
+        out.write_all(&buf[..n]).map_err(CopyError::Write)?;
+    }
+}
+
+/// A zip feature this build can't read, as opposed to a broken zip.
+fn unsupported(e: &ZipError) -> bool {
+    matches!(
+        e,
+        ZipError::UnsupportedArchive(_)
+            | ZipError::CompressionMethodNotSupported(_)
+            | ZipError::InvalidPassword
+    )
+}
+
+/// Reads every entry of `zip` and checks its CRC, writing nothing (spec
+/// §5: a zip RomM hashes by its contents is checked this way). Entries
+/// this build can't read (another compression method, encryption) are
+/// passed over: they are the emulator's business, not corruption.
+pub fn check(zip: &Path) -> Result<()> {
+    let file = File::open(zip).with_context(|| format!("opening {}", zip.display()))?;
+    let mut archive = match ZipArchive::new(file) {
+        Ok(a) => a,
+        Err(e) if unsupported(&e) => return Ok(()),
+        Err(e) => bail!("broken zip: {e}"),
+    };
+    for i in 0..archive.len() {
+        let mut entry = match archive.by_index(i) {
+            Ok(e) => e,
+            Err(e) if unsupported(&e) => continue,
+            Err(e) => bail!("broken zip: {e}"),
+        };
+        if entry.is_dir() {
+            continue;
+        }
+        match copy_entry(&mut entry, &mut io::sink()) {
+            Ok(()) => {}
+            Err(CopyError::Read(e)) if e.kind() == ErrorKind::Unsupported => {}
+            Err(CopyError::Read(e) | CopyError::Write(e)) => {
+                let name = entry.name().map(|n| n.into_owned()).unwrap_or_default();
+                bail!("zip entry {name:?} is corrupt: {e}");
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -188,5 +277,91 @@ mod tests {
             [1u8; 1000]
         );
         assert!(into.join("extras").is_dir());
+    }
+
+    fn stored(w: &mut ZipWriter<File>, name: &str, body: &[u8]) {
+        let o = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        w.start_file(name, o).unwrap();
+        w.write_all(body).unwrap();
+    }
+
+    /// Replaces every `from` in the file with `to` (same length).
+    fn patch(p: &Path, from: &[u8], to: &[u8]) {
+        assert_eq!(from.len(), to.len());
+        let mut b = fs::read(p).unwrap();
+        let mut hits = 0;
+        for i in 0..=b.len() - from.len() {
+            if &b[i..i + from.len()] == from {
+                b[i..i + from.len()].copy_from_slice(to);
+                hits += 1;
+            }
+        }
+        assert!(hits > 0);
+        fs::write(p, b).unwrap();
+    }
+
+    fn assert_unextractable(z: &Path, into: &Path) {
+        let e = extract(z, into).unwrap_err();
+        assert!(e.downcast_ref::<Unextractable>().is_some(), "{e:#}");
+        assert!(!into.exists());
+    }
+
+    #[test]
+    fn bad_crc_is_unextractable_and_fails_check() {
+        let t = tempfile::tempdir().unwrap();
+        let z = make(t.path(), |w| stored(w, "Game.iso", b"GOOD-DATA-GOOD-DATA"));
+        check(&z).unwrap();
+        patch(&z, b"GOOD-DATA-GOOD", b"BAD!-DATA-GOOD");
+        assert_unextractable(&z, &t.path().join("out"));
+        assert!(check(&z).is_err());
+    }
+
+    #[test]
+    fn corrupt_deflate_is_unextractable_and_fails_check() {
+        let t = tempfile::tempdir().unwrap();
+        let body: Vec<u8> = (0..20_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let z = make(t.path(), |w| add(w, "Game.iso", &body));
+        check(&z).unwrap();
+        // Garble the middle of the compressed data (the local header is 30
+        // bytes plus the name; the central directory is at the end).
+        let mut b = fs::read(&z).unwrap();
+        let mid = b.len() / 2;
+        for x in &mut b[mid..mid + 64] {
+            *x = !*x;
+        }
+        fs::write(&z, b).unwrap();
+        assert_unextractable(&z, &t.path().join("out"));
+        assert!(check(&z).is_err());
+    }
+
+    /// Two entries that land on the same path (here a folder and a file;
+    /// on exFAT also names differing only in case).
+    #[test]
+    fn colliding_entries_are_unextractable() {
+        let t = tempfile::tempdir().unwrap();
+        let z = make(t.path(), |w| {
+            w.add_directory("a.bin/", SimpleFileOptions::default())
+                .unwrap();
+            stored(w, "a.bin", b"one");
+        });
+        assert_unextractable(&z, &t.path().join("out"));
+    }
+
+    #[test]
+    fn check_passes_over_unsupported_methods() {
+        let t = tempfile::tempdir().unwrap();
+        let z = make(t.path(), |w| stored(w, "Game.iso", b"data"));
+        // Method 0 (stored) to 12 (bzip2, not in this build), in the local
+        // header (offset 8) and the central directory entry (offset 10).
+        let mut b = fs::read(&z).unwrap();
+        let find = |b: &[u8], sig: &[u8]| b.windows(4).position(|w| w == sig).unwrap();
+        let local = find(&b, b"PK\x03\x04");
+        let central = find(&b, b"PK\x01\x02");
+        b[local + 8] = 12;
+        b[central + 10] = 12;
+        fs::write(&z, b).unwrap();
+        check(&z).unwrap();
+        // Unpacking it is another matter: it never will.
+        assert_unextractable(&z, &t.path().join("out"));
     }
 }

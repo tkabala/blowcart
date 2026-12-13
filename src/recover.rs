@@ -279,11 +279,7 @@ fn check_file(
     let checked = match row.layout {
         Layout::File | Layout::Nested => {
             let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            let sha1 = row
-                .sha1
-                .as_deref()
-                .filter(|_| !fetch::hashed_by_content(name));
-            fetch::verify(dest, row.size, sha1)
+            fetch::verify_named(dest, name, row.size, row.sha1.as_deref())
         }
         Layout::Unpack => {
             let members = zip_members(row, files)?;
@@ -329,12 +325,7 @@ fn check_folder(
         Layout::M3uDir => {
             let list = files(row.rom_id).context("asking RomM for the game's files")?;
             list.into_iter()
-                .map(|f| {
-                    let sha1 = f
-                        .sha1_hash
-                        .filter(|_| !fetch::hashed_by_content(&f.file_name));
-                    (f.file_name, f.file_size_bytes, sha1)
-                })
+                .map(|f| (f.file_name, f.file_size_bytes, f.sha1_hash))
                 .collect()
         }
         Layout::Unpack => {
@@ -364,8 +355,13 @@ fn check_folder(
             bail!("RomM lists a file named {name:?}");
         }
         let path = dest.join(name);
-        fetch::verify(&path, *size, sha1.as_deref())
-            .with_context(|| format!("{}", path.display()))?;
+        let checked = match row.layout {
+            // RomM's files, archives hashed by what is inside them.
+            Layout::M3uDir => fetch::verify_named(&path, name, *size, sha1.as_deref()),
+            // Zip members, hashed as they are.
+            _ => fetch::verify(&path, *size, sha1.as_deref()),
+        };
+        checked.with_context(|| format!("{}", path.display()))?;
     }
     let mut m = manifest::of_dir(dest)?;
     m.files.retain(|e| e.path != STAGE_STAMP);
