@@ -1,10 +1,11 @@
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use blowcart::config::BaseUrl;
 use blowcart::esde::paths::EsdePaths;
 use blowcart::fetch::{FetchEnv, Fetched, fetch, fetch_with};
+use blowcart::manifest;
 use blowcart::placeholder::{self, Placeholder};
 use blowcart::progress::Progress;
 use blowcart::romm::{Flow, Romm};
@@ -15,6 +16,8 @@ const BODY: &[u8] = b"0123456789abcdefghij";
 
 struct Fake {
     cancel: bool,
+    /// Cancel on the first update past this many bytes.
+    cancel_above: Option<u64>,
     updates: Vec<(u64, Option<u64>)>,
     errors: Vec<String>,
 }
@@ -23,6 +26,7 @@ impl Fake {
     fn new() -> Fake {
         Fake {
             cancel: false,
+            cancel_above: None,
             updates: vec![],
             errors: vec![],
         }
@@ -33,7 +37,7 @@ impl Progress for Fake {
     fn stage(&mut self, _text: &str) {}
     fn update(&mut self, done: u64, total: Option<u64>) -> Flow {
         self.updates.push((done, total));
-        if self.cancel {
+        if self.cancel || self.cancel_above.is_some_and(|n| done > n) {
             Flow::Cancel
         } else {
             Flow::Continue
@@ -139,7 +143,7 @@ fn fetch_replaces_placeholder() {
     mock_ok(&mut server, BODY);
     let mut e = good();
     let mut p = Fake::new();
-    let r = fetch(&e.paths, &mut e.state, &client(&server), &e.rom, &mut p).unwrap();
+    let r = fetch(&e.paths, &mut e.state, &client(&server), &e.rom, 0, &mut p).unwrap();
     assert!(matches!(r, Fetched::Ready(ref x) if x == &e.rom));
     assert_eq!(fs::read(&e.rom).unwrap(), BODY);
     assert_eq!(status(&e), Status::Local);
@@ -165,7 +169,7 @@ fn fetch_resumes_part() {
     fs::create_dir_all(&e.tmp).unwrap();
     fs::write(e.tmp.join("7.part"), &BODY[..10]).unwrap();
     let mut p = Fake::new();
-    let r = fetch(&e.paths, &mut e.state, &client(&server), &e.rom, &mut p).unwrap();
+    let r = fetch(&e.paths, &mut e.state, &client(&server), &e.rom, 0, &mut p).unwrap();
     assert!(matches!(r, Fetched::Ready(_)));
     assert_eq!(fs::read(&e.rom).unwrap(), BODY);
     m.assert();
@@ -178,7 +182,7 @@ fn fetch_size_mismatch_retries_once_then_fails() {
     let mut e = good();
     let before = fs::read(&e.rom).unwrap();
     let mut p = Fake::new();
-    let err = fetch(&e.paths, &mut e.state, &client(&server), &e.rom, &mut p).unwrap_err();
+    let err = fetch(&e.paths, &mut e.state, &client(&server), &e.rom, 0, &mut p).unwrap_err();
     assert!(format!("{err:#}").contains("size"), "{err:#}");
     m.assert();
     assert_eq!(fs::read(&e.rom).unwrap(), before);
@@ -193,7 +197,7 @@ fn fetch_sha1_mismatch_fails() {
     let mut e = good();
     let before = fs::read(&e.rom).unwrap();
     let mut p = Fake::new();
-    let err = fetch(&e.paths, &mut e.state, &client(&server), &e.rom, &mut p).unwrap_err();
+    let err = fetch(&e.paths, &mut e.state, &client(&server), &e.rom, 0, &mut p).unwrap_err();
     assert!(format!("{err:#}").contains("sha1"), "{err:#}");
     m.assert();
     assert_eq!(fs::read(&e.rom).unwrap(), before);
@@ -207,7 +211,7 @@ fn fetch_without_sha1_checks_size_only() {
     mock_ok(&mut server, BODY);
     let mut e = setup(None, BODY.len() as u64);
     let mut p = Fake::new();
-    let r = fetch(&e.paths, &mut e.state, &client(&server), &e.rom, &mut p).unwrap();
+    let r = fetch(&e.paths, &mut e.state, &client(&server), &e.rom, 0, &mut p).unwrap();
     assert!(matches!(r, Fetched::Ready(_)));
     assert_eq!(fs::read(&e.rom).unwrap(), BODY);
 }
@@ -220,7 +224,7 @@ fn fetch_cancel_keeps_part() {
     let before = fs::read(&e.rom).unwrap();
     let mut p = Fake::new();
     p.cancel = true;
-    let r = fetch(&e.paths, &mut e.state, &client(&server), &e.rom, &mut p).unwrap();
+    let r = fetch(&e.paths, &mut e.state, &client(&server), &e.rom, 0, &mut p).unwrap();
     assert!(matches!(r, Fetched::Cancelled));
     assert!(e.tmp.join("7.part").exists());
     assert_eq!(fs::read(&e.rom).unwrap(), before);
@@ -237,7 +241,7 @@ fn fetch_error_resets_downloading() {
         .create();
     let mut e = good();
     let mut p = Fake::new();
-    assert!(fetch(&e.paths, &mut e.state, &client(&server), &e.rom, &mut p).is_err());
+    assert!(fetch(&e.paths, &mut e.state, &client(&server), &e.rom, 0, &mut p).is_err());
     assert_eq!(status(&e), Status::Remote);
 }
 
@@ -260,6 +264,7 @@ fn fetch_refuses_when_target_changed() {
         &mut e.state,
         &client(&server),
         &e.rom,
+        0,
         &mut p,
         &env,
     )
@@ -278,7 +283,7 @@ fn fetch_second_writer_fails_fast() {
     let lock = fs::File::create(e.tmp.join("7.lock")).unwrap();
     lock.lock().unwrap();
     let mut p = Fake::new();
-    let err = fetch(&e.paths, &mut e.state, &client(&server), &e.rom, &mut p).unwrap_err();
+    let err = fetch(&e.paths, &mut e.state, &client(&server), &e.rom, 0, &mut p).unwrap_err();
     assert!(
         format!("{err:#}").contains("already downloading"),
         "{err:#}"
@@ -290,9 +295,9 @@ fn fetch_second_writer_fails_fast() {
 fn fetch_not_enough_space() {
     let server = mockito::Server::new();
     let mut e = setup(None, 100 * 1024 * 1024);
-    let asked = Cell::new(false);
-    let free = |_: &Path| {
-        asked.set(true);
+    let asked = RefCell::new(None);
+    let free = |p: &Path| {
+        *asked.borrow_mut() = Some(p.to_path_buf());
         50 * 1024 * 1024
     };
     let nop = || {};
@@ -307,12 +312,14 @@ fn fetch_not_enough_space() {
         &mut e.state,
         &client(&server),
         &e.rom,
+        0,
         &mut p,
         &env,
     )
     .unwrap_err();
     let msg = format!("{err:#}");
-    assert!(asked.get());
+    // Measured where the game goes, not in tmp/.
+    assert_eq!(asked.into_inner(), Some(e.paths.system_dir("snes")));
     assert!(msg.contains("164 MB") && msg.contains("50 MB"), "{msg}");
     assert_eq!(status(&e), Status::Remote);
     let _ = env_default();
@@ -337,6 +344,7 @@ fn fetch_exdev_rechecks_target_after_copy() {
         &mut e.state,
         &client(&server),
         &e.rom,
+        0,
         &mut p,
         &env,
     )
@@ -379,6 +387,7 @@ fn fetch_refuses_when_placeholder_rewritten() {
         &mut e.state,
         &client(&server),
         &e.rom,
+        0,
         &mut p,
         &env,
     )
@@ -398,11 +407,388 @@ fn progress_total_falls_back_to_placeholder_size() {
         .create();
     let mut e = good();
     let mut p = Fake::new();
-    fetch(&e.paths, &mut e.state, &client(&server), &e.rom, &mut p).unwrap();
+    fetch(&e.paths, &mut e.state, &client(&server), &e.rom, 0, &mut p).unwrap();
     assert!(!p.updates.is_empty());
     assert!(
         p.updates.iter().all(|u| u.1 == Some(BODY.len() as u64)),
         "{:?}",
         p.updates
     );
+}
+
+// ---- folder games (`m3u-dir`) and `nested` ----
+
+/// One file of a multi-file game: RomM file id, name, contents.
+struct RF {
+    id: u64,
+    name: &'static str,
+    body: Vec<u8>,
+}
+
+fn rf(id: u64, name: &'static str, body: &[u8]) -> RF {
+    RF {
+        id,
+        name,
+        body: body.to_vec(),
+    }
+}
+
+/// The path RomM serves a file at: `encode_segment` in `src/romm`.
+fn file_url(f: &RF) -> String {
+    let mut s = format!("/api/roms/{}/files/content/", f.id);
+    for b in f.name.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~()!'*".contains(&b) {
+            s.push(b as char);
+        } else {
+            s.push_str(&format!("%{b:02X}"));
+        }
+    }
+    s
+}
+
+fn detail_json(files: &[RF]) -> String {
+    let files: Vec<serde_json::Value> = files
+        .iter()
+        .map(|f| {
+            serde_json::json!({
+                "id": f.id,
+                "file_name": f.name,
+                "file_size_bytes": f.body.len(),
+                "sha1_hash": sha1_hex(&f.body),
+            })
+        })
+        .collect();
+    serde_json::json!({ "id": 7, "files": files }).to_string()
+}
+
+fn mock_detail(server: &mut mockito::Server, files: &[RF]) -> mockito::Mock {
+    server
+        .mock("GET", "/api/roms/7")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(detail_json(files))
+        .create()
+}
+
+fn mock_file(server: &mut mockito::Server, f: &RF) -> mockito::Mock {
+    server
+        .mock("GET", file_url(f).as_str())
+        .with_status(200)
+        .with_body(&f.body)
+        .create()
+}
+
+/// A placeholder `<system>/<name>` for game 7 with the given layout.
+fn setup_layout(system: &str, name: &str, layout: Layout, files: &[RF]) -> Env {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = EsdePaths {
+        esde_dir: dir.path().join("ES-DE"),
+        roms_dir: dir.path().join("roms"),
+        media_dir: dir.path().join("media"),
+    };
+    fs::create_dir_all(paths.system_dir(system)).unwrap();
+    let rom = paths.system_dir(system).join(name);
+    let size: u64 = files.iter().map(|f| f.body.len() as u64).sum();
+    let sha1 = (files.len() == 1).then(|| sha1_hex(&files[0].body));
+    placeholder::write(
+        &rom,
+        &Placeholder {
+            rom_id: 7,
+            sha1: sha1.clone(),
+            size,
+        },
+    )
+    .unwrap();
+    let mut state = State::open(&dir.path().join("state.db")).unwrap();
+    state
+        .upsert(&GameRow {
+            rom_id: 7,
+            system: system.into(),
+            rel_path: name.into(),
+            sha1,
+            size,
+            status: Status::Remote,
+            pinned: false,
+            last_played: None,
+            layout,
+            local_since: None,
+        })
+        .unwrap();
+    let tmp = paths.roms_dir.join(".blowcart/tmp");
+    Env {
+        _dir: dir,
+        paths,
+        state,
+        rom,
+        tmp,
+    }
+}
+
+fn psx_game(files: &[RF]) -> Env {
+    setup_layout("psx", "Game.m3u", Layout::M3uDir, files)
+}
+
+fn two_discs() -> Vec<RF> {
+    vec![
+        rf(
+            9001,
+            "Game (Disc 1).cue",
+            b"FILE \"Game (Disc 1).bin\" BINARY\n",
+        ),
+        rf(9002, "Game (Disc 1).bin", &[1u8; 300]),
+        rf(
+            9003,
+            "Game (Disc 2).cue",
+            b"FILE \"Game (Disc 2).bin\" BINARY\n",
+        ),
+        rf(9004, "Game (Disc 2).bin", &[2u8; 400]),
+    ]
+}
+
+fn sorted_names(dir: &Path) -> Vec<String> {
+    let mut v = names(dir);
+    v.sort();
+    v
+}
+
+#[test]
+fn dir_fetch_downloads_all_and_writes_m3u() {
+    let mut server = mockito::Server::new();
+    let files = two_discs();
+    mock_detail(&mut server, &files);
+    let mocks: Vec<_> = files.iter().map(|f| mock_file(&mut server, f)).collect();
+    let mut e = psx_game(&files);
+    let mut p = Fake::new();
+    let r = fetch(&e.paths, &mut e.state, &client(&server), &e.rom, 0, &mut p).unwrap();
+    let Fetched::Ready(path) = r else {
+        panic!("{r:?}")
+    };
+    assert_eq!(path, e.rom.join("Game.m3u"));
+    assert!(e.rom.is_dir());
+    for f in &files {
+        assert_eq!(fs::read(e.rom.join(f.name)).unwrap(), f.body, "{}", f.name);
+    }
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "Game (Disc 1).cue\nGame (Disc 2).cue\n"
+    );
+    assert_eq!(names(&e.rom).len(), 5);
+    let row = e.state.by_rom_id(7).unwrap().unwrap();
+    assert_eq!(row.status, Status::Local);
+    assert!(row.local_since.is_some());
+    let m = manifest::read(&e.state.manifest_path(7)).unwrap().unwrap();
+    assert_eq!(m.files.len(), 5);
+    assert!(!e.paths.stage_dir(7).exists());
+    for m in mocks {
+        m.assert();
+    }
+    let total: u64 = files.iter().map(|f| f.body.len() as u64).sum();
+    assert!(
+        p.updates.iter().all(|u| u.1 == Some(total)),
+        "{:?}",
+        p.updates
+    );
+    assert_eq!(p.updates.last().unwrap().0, total);
+}
+
+#[test]
+fn dir_fetch_awkward_names() {
+    let mut server = mockito::Server::new();
+    let files = vec![
+        rf(
+            9101,
+            "Tomb & Raider #1 (Ünïcode) (Track 01).bin",
+            b"track one",
+        ),
+        rf(
+            9102,
+            "Tomb & Raider #1 (Ünïcode) (Track 02).bin",
+            b"track two",
+        ),
+        rf(9103, "Tomb & Raider #1 (Ünïcode).cue", b"cue sheet"),
+    ];
+    mock_detail(&mut server, &files);
+    let mocks: Vec<_> = files.iter().map(|f| mock_file(&mut server, f)).collect();
+    assert_eq!(
+        file_url(&files[2]),
+        "/api/roms/9103/files/content/Tomb%20%26%20Raider%20%231%20(%C3%9Cn%C3%AFcode).cue"
+    );
+    let mut e = psx_game(&files);
+    let mut p = Fake::new();
+    let r = fetch(&e.paths, &mut e.state, &client(&server), &e.rom, 0, &mut p).unwrap();
+    let Fetched::Ready(path) = r else {
+        panic!("{r:?}")
+    };
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        "Tomb & Raider #1 (Ünïcode).cue\n".as_bytes()
+    );
+    for f in &files {
+        assert_eq!(fs::read(e.rom.join(f.name)).unwrap(), f.body, "{}", f.name);
+    }
+    for m in mocks {
+        m.assert();
+    }
+}
+
+#[test]
+fn dir_fetch_resumes_after_cancel() {
+    let mut server = mockito::Server::new();
+    // Bigger than one 64 KiB read, so the cancel leaves a partial file.
+    let big: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+    let files = vec![
+        rf(9001, "Game (Disc 1).cue", b"disc one"),
+        rf(9002, "Game (Disc 2).cue", &big),
+    ];
+    let detail = mock_detail(&mut server, &files);
+    let first = [
+        mock_file(&mut server, &files[0]),
+        mock_file(&mut server, &files[1]),
+    ];
+    let mut e = psx_game(&files);
+    let mut p = Fake::new();
+    p.cancel_above = Some(files[0].body.len() as u64);
+    let r = fetch(&e.paths, &mut e.state, &client(&server), &e.rom, 0, &mut p).unwrap();
+    assert!(matches!(r, Fetched::Cancelled), "{r:?}");
+    assert_eq!(status(&e), Status::Remote);
+    let stage = e.paths.stage_dir(7);
+    assert_eq!(
+        sorted_names(&stage),
+        ["Game (Disc 1).cue", "Game (Disc 2).cue.part"]
+    );
+    let have = fs::metadata(stage.join("Game (Disc 2).cue.part"))
+        .unwrap()
+        .len() as usize;
+    assert!(have > 0 && have < big.len(), "{have}");
+    assert!(placeholder::read(&e.rom).unwrap().is_some());
+    for m in first {
+        m.remove();
+    }
+    detail.remove();
+
+    mock_detail(&mut server, &files);
+    let one = mock_file(&mut server, &files[0]).expect(0);
+    let two = server
+        .mock("GET", file_url(&files[1]).as_str())
+        .match_header("range", format!("bytes={have}-").as_str())
+        .with_status(206)
+        .with_header(
+            "content-range",
+            &format!("bytes {have}-{}/{}", big.len() - 1, big.len()),
+        )
+        .with_body(&big[have..])
+        .create();
+    let mut p = Fake::new();
+    let r = fetch(&e.paths, &mut e.state, &client(&server), &e.rom, 0, &mut p).unwrap();
+    assert!(matches!(r, Fetched::Ready(_)), "{r:?}");
+    assert_eq!(fs::read(e.rom.join("Game (Disc 2).cue")).unwrap(), big);
+    assert_eq!(status(&e), Status::Local);
+    one.assert();
+    two.assert();
+}
+
+#[test]
+fn dir_fetch_bad_file_fails_after_retry() {
+    let mut server = mockito::Server::new();
+    let files = two_discs();
+    mock_detail(&mut server, &files);
+    mock_file(&mut server, &files[0]);
+    let bad = server
+        .mock("GET", file_url(&files[1]).as_str())
+        .with_status(200)
+        .with_body([9u8; 300])
+        .expect(2)
+        .create();
+    let mut e = psx_game(&files);
+    let before = fs::read(&e.rom).unwrap();
+    let mut p = Fake::new();
+    let err = fetch(&e.paths, &mut e.state, &client(&server), &e.rom, 0, &mut p).unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("Game (Disc 1).bin"), "{msg}");
+    bad.assert();
+    let stage = e.paths.stage_dir(7);
+    assert_eq!(
+        fs::read(stage.join("Game (Disc 1).cue")).unwrap(),
+        files[0].body
+    );
+    assert!(!stage.join("Game (Disc 1).bin.part").exists());
+    assert_eq!(fs::read(&e.rom).unwrap(), before);
+    assert_eq!(status(&e), Status::Remote);
+}
+
+#[test]
+fn dir_fetch_uses_romm_m3u() {
+    for m3u_name in ["Game.m3u", "Custom.m3u"] {
+        let mut server = mockito::Server::new();
+        let custom = b"Game (Disc 2).cue\nGame (Disc 1).cue\n";
+        let mut files = two_discs();
+        files.push(rf(9005, m3u_name, custom));
+        mock_detail(&mut server, &files);
+        for f in &files {
+            mock_file(&mut server, f);
+        }
+        let mut e = psx_game(&files);
+        let mut p = Fake::new();
+        let r = fetch(&e.paths, &mut e.state, &client(&server), &e.rom, 0, &mut p).unwrap();
+        let Fetched::Ready(path) = r else {
+            panic!("{r:?}")
+        };
+        assert_eq!(fs::read(&path).unwrap(), custom, "{m3u_name}");
+        // RomM's own file stays too when its name differs.
+        assert_eq!(fs::read(e.rom.join(m3u_name)).unwrap(), custom);
+        assert_eq!(
+            names(&e.rom).len(),
+            files.len() + usize::from(m3u_name != "Game.m3u")
+        );
+    }
+}
+
+#[test]
+fn dir_fetch_refuses_bad_file_lists() {
+    let cases: Vec<(Vec<RF>, &str)> = vec![
+        (vec![], "no files"),
+        (vec![rf(1, "..", b"x"), rf(2, "a.cue", b"y")], "\"..\""),
+        (
+            vec![
+                rf(1, "a.m3u", b"x"),
+                rf(2, "b.m3u", b"y"),
+                rf(3, "a.cue", b"z"),
+            ],
+            "several .m3u",
+        ),
+        (vec![rf(1, "a.bin", b"x")], ".m3u"),
+    ];
+    for (files, want) in cases {
+        let mut server = mockito::Server::new();
+        mock_detail(&mut server, &files);
+        let mut e = psx_game(&files);
+        let before = fs::read(&e.rom).unwrap();
+        let mut p = Fake::new();
+        let err = fetch(&e.paths, &mut e.state, &client(&server), &e.rom, 0, &mut p).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains(want), "{want}: {msg}");
+        assert_eq!(fs::read(&e.rom).unwrap(), before);
+        assert_eq!(status(&e), Status::Remote);
+    }
+}
+
+#[test]
+fn nested_fetch_uses_file_id() {
+    let mut server = mockito::Server::new();
+    let files = vec![rf(9100, "inner.iso", BODY)];
+    mock_detail(&mut server, &files);
+    let m = server
+        .mock("GET", "/api/roms/9100/files/content/inner.iso")
+        .with_status(200)
+        .with_body(BODY)
+        .create();
+    let mut e = setup_layout("ps2", "inner.iso", Layout::Nested, &files);
+    let mut p = Fake::new();
+    let r = fetch(&e.paths, &mut e.state, &client(&server), &e.rom, 0, &mut p).unwrap();
+    assert!(matches!(r, Fetched::Ready(ref x) if x == &e.rom), "{r:?}");
+    assert_eq!(fs::read(&e.rom).unwrap(), BODY);
+    let row = e.state.by_rom_id(7).unwrap().unwrap();
+    assert_eq!(row.status, Status::Local);
+    assert!(row.local_since.is_some());
+    m.assert();
 }

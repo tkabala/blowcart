@@ -21,7 +21,7 @@ pub enum Launch {
     M3u(Vec<String>),
 }
 
-fn lower_ext(name: &str) -> String {
+pub(crate) fn lower_ext(name: &str) -> String {
     name.rfind('.')
         .map(|i| name[i..].to_ascii_lowercase())
         .unwrap_or_default()

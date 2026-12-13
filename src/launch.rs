@@ -33,7 +33,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
     matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(x), Ok(y)) if x == y)
 }
 
-fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -179,7 +179,14 @@ fn prepare(
     let paths = paths::discover(&home(), &cfg.esde)?;
     let mut state = State::open(&state_path())?;
     let expected = expected_path(&state, &paths, rom, ph)?;
-    match fetch::fetch(&paths, &mut state, &romm, &expected, progress)? {
+    match fetch::fetch(
+        &paths,
+        &mut state,
+        &romm,
+        &expected,
+        cfg.cache.min_free.bytes,
+        progress,
+    )? {
         Fetched::Ready(_) => Ok(Some((state, ph.rom_id))),
         Fetched::Cancelled => Ok(None),
     }
