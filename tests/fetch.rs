@@ -1363,3 +1363,80 @@ fn dir_fetch_rejects_zip_with_bad_crc() {
     assert!(!e.paths.stage_dir(7).join("Extras.zip").exists());
     assert_eq!(status(&e), Status::Remote);
 }
+
+// ---- eviction keeps folders holding the user's files ----
+
+/// A downloaded folder game `snes/F<id>.m3u/` (10 bytes) last played at
+/// `played`, with a manifest of its files when `manifest`.
+fn add_local_folder(e: &mut Env, id: u64, played: Option<i64>, manifest: bool) -> PathBuf {
+    let name = format!("F{id}.m3u");
+    let dir = e.paths.system_dir("snes").join(&name);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(&name), "F.cue\n").unwrap();
+    fs::write(dir.join("F.cue"), "cue").unwrap();
+    e.state
+        .upsert(&GameRow {
+            rom_id: id,
+            system: "snes".into(),
+            rel_path: name,
+            sha1: None,
+            size: 10,
+            status: Status::Local,
+            pinned: false,
+            last_played: played,
+            layout: Layout::M3uDir,
+            local_since: Some(1),
+        })
+        .unwrap();
+    if manifest {
+        let m = manifest::of_dir(&dir).unwrap();
+        manifest::write(&e.state.manifest_path(id), &m).unwrap();
+    }
+    dir
+}
+
+/// Launches game 7 with room for it once one 10-byte game is evicted.
+fn launch_needing_one_eviction(e: &mut Env) -> Fake {
+    let mut server = mockito::Server::new();
+    mock_ok(&mut server, BODY);
+    let mut p = Fake::new();
+    let free = HEADROOM + BODY.len() as u64 - 5;
+    run_with_free(e, &server, free, 0, &mut p).unwrap();
+    assert_eq!(fs::read(&e.rom).unwrap(), BODY);
+    p
+}
+
+#[test]
+fn launch_skips_folder_with_user_files() {
+    let mut e = good();
+    let folder = add_local_folder(&mut e, 8, Some(1), true);
+    fs::write(folder.join("F.sbi"), "the user's").unwrap();
+    let newer = add_local(&mut e, 9, Some(5));
+    launch_needing_one_eviction(&mut e);
+    assert_eq!(fs::read(folder.join("F.sbi")).unwrap(), b"the user's");
+    assert_eq!(e.state.by_rom_id(8).unwrap().unwrap().status, Status::Local);
+    assert!(placeholder::is_placeholder(&newer));
+}
+
+#[test]
+fn launch_skips_folder_without_manifest() {
+    let mut e = good();
+    let folder = add_local_folder(&mut e, 8, Some(1), false);
+    let newer = add_local(&mut e, 9, Some(5));
+    launch_needing_one_eviction(&mut e);
+    assert!(folder.join("F.cue").exists());
+    assert_eq!(e.state.by_rom_id(8).unwrap().unwrap().status, Status::Local);
+    assert!(placeholder::is_placeholder(&newer));
+}
+
+#[test]
+fn launch_evicts_clean_folder() {
+    let mut e = good();
+    let folder = add_local_folder(&mut e, 8, Some(1), true);
+    // The stage stamp is blowcart's own.
+    fs::write(folder.join(".blowcart-stage"), "- 10\n").unwrap();
+    let newer = add_local(&mut e, 9, Some(5));
+    launch_needing_one_eviction(&mut e);
+    assert!(placeholder::is_placeholder(&folder));
+    assert_eq!(fs::read(&newer).unwrap(), b"0123456789");
+}

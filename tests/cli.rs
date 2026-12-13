@@ -552,6 +552,8 @@ fn cache_env(games: &[blowcart::state::GameRow]) -> Env {
                 fs::create_dir_all(&path).unwrap();
                 fs::write(path.join(&g.rel_path), "Game (Disc 1).chd\n").unwrap();
                 fs::write(path.join("Game (Disc 1).chd"), "disc").unwrap();
+                let m = blowcart::manifest::of_dir(&path).unwrap();
+                blowcart::manifest::write(&st.manifest_path(g.rom_id), &m).unwrap();
             }
             _ => fs::write(&path, "real").unwrap(),
         }
@@ -777,4 +779,69 @@ fn trim_reports_shortfall() {
         fs::read_to_string(gamelist_path(&e, "snes")).unwrap(),
         GONE_LIST
     );
+}
+
+/// A downloaded folder game `psx/Game.m3u/` (game 9) that also holds a
+/// file of the user's, or has no manifest.
+fn folder_env(user_file: bool, manifest: bool) -> (Env, std::path::PathBuf) {
+    use blowcart::state::{Layout, Status};
+    let mut g = game(9, "psx/Game.m3u", Status::Local);
+    g.layout = Layout::M3uDir;
+    g.last_played = Some(1);
+    let e = cache_env(&[g]);
+    let dir = e.home.path().join("Emulation/roms/psx/Game.m3u");
+    if user_file {
+        fs::write(dir.join("Game (Disc 1).sbi"), "mine").unwrap();
+    }
+    if !manifest {
+        fs::remove_file(state_of(&e).manifest_path(9)).unwrap();
+    }
+    (e, dir)
+}
+
+#[test]
+fn evict_refuses_folder_with_user_files() {
+    use blowcart::state::Status;
+    let (e, dir) = folder_env(true, true);
+    let o = cmd(&e).args(["cache", "evict", "9"]).output().unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stderr(&o).contains("Game (Disc 1).sbi"), "{}", stderr(&o));
+    assert_eq!(fs::read(dir.join("Game (Disc 1).sbi")).unwrap(), b"mine");
+    assert!(dir.join("Game (Disc 1).chd").exists());
+    assert_eq!(
+        state_of(&e).by_rom_id(9).unwrap().unwrap().status,
+        Status::Local
+    );
+}
+
+#[test]
+fn evict_refuses_folder_without_manifest() {
+    use blowcart::state::Status;
+    let (e, dir) = folder_env(false, false);
+    let o = cmd(&e).args(["cache", "evict", "9"]).output().unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stderr(&o).contains("manifest"), "{}", stderr(&o));
+    assert!(dir.join("Game (Disc 1).chd").exists());
+    assert_eq!(
+        state_of(&e).by_rom_id(9).unwrap().unwrap().status,
+        Status::Local
+    );
+}
+
+#[test]
+fn trim_skips_folder_with_user_files() {
+    let (e, dir) = folder_env(true, true);
+    let o = cmd(&e)
+        .args(["cache", "trim"])
+        .env("BLOWCART_TEST_FREE_SPACE", GIB.to_string())
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(
+        stdout(&o).contains("psx/Game.m3u: kept: ") && stdout(&o).contains("Game (Disc 1).sbi"),
+        "{}",
+        stdout(&o)
+    );
+    assert!(dir.join("Game (Disc 1).chd").exists());
+    assert!(dir.join("Game (Disc 1).sbi").exists());
 }

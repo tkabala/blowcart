@@ -543,11 +543,25 @@ fn set_pinned(
 /// runs; a floor out of reach is a warning, not a failure.
 fn trim(paths: &paths::EsdePaths, state: &mut State, min_free: u64) -> Result<i32> {
     let free = free_space(&paths.roms_dir);
-    let rows: Vec<GameRow> = state
+    let mut rows: Vec<GameRow> = state
         .all()?
         .into_iter()
         .filter(|r| !crate::fsutil::lock_held(paths, r.rom_id))
         .collect();
+    // A folder holding the user's files (or without a manifest) stays.
+    rows.retain(|r| {
+        let candidate = matches!(r.status, Status::Local | Status::Orphaned) && !r.pinned;
+        match candidate
+            .then(|| cache::eviction_blocker(paths, state, r))
+            .flatten()
+        {
+            Some(why) => {
+                println!("{}: kept: {why}", shown(r));
+                false
+            }
+            None => true,
+        }
+    });
     let (ids, _) = cache::trim_plan(&rows, free, min_free);
     let mut esde_up = None;
     let mut freed = 0u64;

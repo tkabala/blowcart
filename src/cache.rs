@@ -11,8 +11,10 @@ use crate::config::gib;
 use crate::esde::gamelist;
 use crate::esde::paths::EsdePaths;
 use crate::fsutil;
+use crate::manifest;
 use crate::placeholder::{self, Placeholder};
 use crate::state::{GameRow, State, Status};
+use crate::swap::STAGE_STAMP;
 use crate::sync::apply::remove_covers;
 
 /// A download that doesn't fit, even after evicting everything we may.
@@ -165,6 +167,65 @@ pub fn trim_plan(rows: &[GameRow], free: u64, min_free: u64) -> (Vec<u64>, Optio
     (picked, shortfall)
 }
 
+/// Why the downloaded folder game `row` can't be evicted: deleting the
+/// folder would take files blowcart didn't put there (a `.sbi`, a patch, a
+/// save), or there is no manifest to tell them apart. `None` for a game that
+/// is a single file, or a folder holding only what its manifest lists (and
+/// the stage stamp).
+pub fn eviction_blocker(paths: &EsdePaths, state: &State, row: &GameRow) -> Option<String> {
+    let dir = paths.system_dir(&row.system).join(&row.rel_path);
+    if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+        return None;
+    }
+    let m = match manifest::read(&state.manifest_path(row.rom_id)) {
+        Ok(Some(m)) => m,
+        Ok(None) => {
+            return Some("it has no manifest, so blowcart can't tell its files from yours".into());
+        }
+        Err(e) => return Some(format!("its manifest is unreadable ({e:#})")),
+    };
+    let listed: Vec<&str> = m.files.iter().map(|e| e.path.as_str()).collect();
+    let mut extra = Vec::new();
+    unlisted(&dir, "", &listed, &mut extra);
+    if extra.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "it holds files blowcart didn't download: {}",
+        extra.join(", ")
+    ))
+}
+
+/// Collects into `out` what in `dir` (at `prefix` in the game folder) the
+/// manifest doesn't list: files not listed, anything not a plain file or
+/// folder, folders holding nothing listed.
+fn unlisted(dir: &Path, prefix: &str, listed: &[&str], out: &mut Vec<String>) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        out.push(format!("{prefix}(unreadable)"));
+        return;
+    };
+    let mut entries: Vec<_> = rd.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let rel = format!("{prefix}{}", entry.file_name().to_string_lossy());
+        if prefix.is_empty() && rel == STAGE_STAMP {
+            continue;
+        }
+        match entry.file_type() {
+            Ok(t) if t.is_dir() => {
+                let sub = format!("{rel}/");
+                if listed.iter().any(|p| p.starts_with(&sub)) {
+                    unlisted(&entry.path(), &sub, listed, out);
+                } else {
+                    out.push(sub);
+                }
+            }
+            Ok(t) if t.is_file() && listed.contains(&rel.as_str()) => {}
+            _ => out.push(rel),
+        }
+    }
+}
+
 /// Turns a downloaded game back into its placeholder (spec §6). The gamelist
 /// entry is left alone, so favorites and play counts survive.
 pub fn evict_local(paths: &EsdePaths, state: &mut State, row: &GameRow) -> Result<()> {
@@ -176,6 +237,9 @@ pub fn evict_local(paths: &EsdePaths, state: &mut State, row: &GameRow) -> Resul
     else {
         bail!("{} is in use", row.rel_path);
     };
+    if let Some(why) = eviction_blocker(paths, state, row) {
+        bail!("{}: not evicted: {why}", row.rel_path);
+    }
     let path = paths.system_dir(&row.system).join(&row.rel_path);
     if !placeholder::is_placeholder(&path) {
         delete_game(&path)?;
@@ -202,6 +266,9 @@ pub fn evict_orphaned(paths: &EsdePaths, state: &mut State, row: &GameRow) -> Re
     else {
         bail!("{} is in use", row.rel_path);
     };
+    if let Some(why) = eviction_blocker(paths, state, row) {
+        bail!("{}: not evicted: {why}", row.rel_path);
+    }
     // Prepare the gamelist first: one we can't parse leaves the game whole.
     let list = paths.gamelist(&row.system);
     let merged = match fs::read_to_string(&list) {
@@ -377,6 +444,40 @@ mod tests {
         let (ids, short) = trim_plan(&rows, 0, 10);
         assert_eq!(ids, [1]);
         assert_eq!(short, None);
+    }
+
+    #[test]
+    fn blocker_compares_folder_with_manifest() {
+        let t = tempfile::tempdir().unwrap();
+        let paths = EsdePaths {
+            esde_dir: t.path().join("ES-DE"),
+            roms_dir: t.path().join("roms"),
+            media_dir: t.path().join("media"),
+        };
+        let state = State::open(&t.path().join("data/state.db")).unwrap();
+        let mut g = row(7, Status::Local, 10, None, None);
+        g.system = "psx".into();
+        g.rel_path = "Game.m3u".into();
+        let dir = paths.system_dir("psx").join("Game.m3u");
+        fs::create_dir_all(dir.join("disc 2")).unwrap();
+        fs::write(dir.join("Game.m3u"), "x").unwrap();
+        fs::write(dir.join("disc 2/b.bin"), "b").unwrap();
+        let why = eviction_blocker(&paths, &state, &g).unwrap();
+        assert!(why.contains("no manifest"), "{why}");
+
+        let m = manifest::of_dir(&dir).unwrap();
+        manifest::write(&state.manifest_path(7), &m).unwrap();
+        fs::write(dir.join(STAGE_STAMP), "- 10\n").unwrap();
+        assert_eq!(eviction_blocker(&paths, &state, &g), None);
+
+        fs::create_dir_all(dir.join("saves")).unwrap();
+        fs::write(dir.join("disc 2/b.sbi"), "mine").unwrap();
+        let why = eviction_blocker(&paths, &state, &g).unwrap();
+        assert!(why.ends_with(": disc 2/b.sbi, saves/"), "{why}");
+
+        // A single-file game is never blocked.
+        g.rel_path = "Other.bin".into();
+        assert_eq!(eviction_blocker(&paths, &state, &g), None);
     }
 
     #[test]

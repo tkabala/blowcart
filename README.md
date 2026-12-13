@@ -52,7 +52,7 @@ blowcart cache evict <game> # turn one game back into a placeholder now
 blowcart cache trim         # evict least recently played games until min_free is free
 ```
 
-`<game>` is a RomM id or the game's path. Eviction only touches games blowcart downloaded: files and folders you put in your ROM folders yourself, including your own `Name.m3u/` folders that sync linked, are never evicted or swept. Games that RomM no longer lists ("orphaned") are evicted only while ES-DE is not running.
+`<game>` is a RomM id or the game's path. Eviction only touches games blowcart downloaded: files and folders you put in your ROM folders yourself, including your own `Name.m3u/` folders that sync linked, are never evicted or swept. A downloaded folder game that holds a file blowcart didn't put there (a `.sbi`, a patch, a save) is never evicted either: launches pass it over, `cache trim` skips it and says so, and `cache evict` refuses, naming the file. Games that RomM no longer lists ("orphaned") are evicted only while ES-DE is not running.
 
 ## Roadmap
 

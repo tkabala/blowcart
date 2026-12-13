@@ -232,6 +232,8 @@ fn make_room(
         .all()?
         .into_iter()
         .filter(|r| !fsutil::lock_held(paths, r.rom_id))
+        // A folder holding the user's files (or without a manifest) stays.
+        .filter(|r| r.status != Status::Local || cache::eviction_blocker(paths, state, r).is_none())
         .collect();
     let ids = cache::plan_eviction(&rows, needed, free, min_free, Some(launched), false)?;
     if ids.is_empty() {
