@@ -8,7 +8,7 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use crate::esde::paths::EsdePaths;
 use crate::fsutil;
-use crate::layout;
+use crate::layout::{self, Launch};
 use crate::manifest;
 use crate::placeholder::{self, Placeholder};
 use crate::progress::Progress;
@@ -16,6 +16,7 @@ use crate::romm::{Download, Flow, RomFile, Romm};
 use crate::state::{Layout, State, Status};
 use crate::swap::{self, SwapEnv};
 use crate::sync::safe_name;
+use crate::unzip;
 
 const MIB: u64 = 1024 * 1024;
 /// Free space to leave on top of the download itself.
@@ -138,7 +139,27 @@ pub fn fetch_with(
             let stage = paths.stage_dir(ph.rom_id);
             fetch_dir(&job, &stage, &manifest, progress, &mut begin)
         }
-        Layout::Unpack => Err(anyhow!("unpacking zips is not supported yet")),
+        Layout::Unpack => (|| {
+            let files = checked(romm.rom_files(ph.rom_id)?)?;
+            let [zip] = files.as_slice() else {
+                bail!(
+                    "RomM lists {} files for this game, expected one zip: run sync",
+                    files.len()
+                );
+            };
+            if layout::lower_ext(&zip.file_name) != ".zip" {
+                bail!(
+                    "RomM lists {:?} for this game, expected a zip: run sync",
+                    zip.file_name
+                );
+            }
+            let part = tmp.join(format!("{}.part", ph.rom_id));
+            let get = |dest: &Path, cb: &mut OnProgress| {
+                romm.download_file(zip.id, &zip.file_name, dest, cb)
+            };
+            let stage = paths.stage_dir(ph.rom_id);
+            fetch_unpack(&job, &part, &get, &stage, &manifest, progress, &mut begin)
+        })(),
     };
     match result {
         Ok(Fetched::Ready(p)) => {
@@ -206,6 +227,29 @@ fn fetch_file(
     progress: &mut dyn Progress,
     begin: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Fetched> {
+    if !download_verified(job, part, get, progress, begin)? {
+        return Ok(Fetched::Cancelled);
+    }
+    let (ph, rom_path) = (job.ph, job.rom_path);
+    (job.env.before_rename)();
+    if !still_ours(rom_path, ph) {
+        let _ = fs::remove_file(part);
+        bail!("{} changed while downloading", rom_path.display());
+    }
+    put_in_place(part, rom_path, ph, job.env)?;
+    Ok(Fetched::Ready(rom_path.to_path_buf()))
+}
+
+/// Downloads the placeholder's one file into `part` (resuming it) and checks
+/// it against the placeholder's size and SHA-1, retrying once. False when
+/// the user cancelled.
+fn download_verified(
+    job: &Job,
+    part: &Path,
+    get: &Get,
+    progress: &mut dyn Progress,
+    begin: &mut dyn FnMut() -> Result<()>,
+) -> Result<bool> {
     let ph = job.ph;
     let have = fs::metadata(part).map(|m| m.len()).unwrap_or(0);
     job.check_space(ph.size.saturating_sub(have))?;
@@ -218,7 +262,7 @@ fn fetch_file(
     for _ in 0..2 {
         let outcome = get(part, &mut |d, t| progress.update(d, t.or(Some(ph.size))))?;
         if matches!(outcome, Download::Cancelled) {
-            return Ok(Fetched::Cancelled);
+            return Ok(false);
         }
         progress.stage("verifying");
         match verify(part, ph.size, ph.sha1.as_deref()) {
@@ -232,18 +276,123 @@ fn fetch_file(
             }
         }
     }
-    if let Some(e) = last_err {
-        return Err(e);
+    match last_err {
+        Some(e) => Err(e),
+        None => Ok(true),
+    }
+}
+
+/// A zip the system can't read (spec §5.2): downloaded to `part`, unpacked
+/// into `stage`; one member goes over the placeholder, several become a
+/// folder named like the placeholder. `part` is deleted once the game is in
+/// place, or when the zip will never unpack.
+fn fetch_unpack(
+    job: &Job,
+    part: &Path,
+    get: &Get,
+    stage: &Path,
+    manifest_path: &Path,
+    progress: &mut dyn Progress,
+    begin: &mut dyn FnMut() -> Result<()>,
+) -> Result<Fetched> {
+    if !download_verified(job, part, get, progress, begin)? {
+        return Ok(Fetched::Cancelled);
+    }
+    progress.stage("unpacking");
+    if fs::symlink_metadata(stage).is_ok() {
+        fs::remove_dir_all(stage).with_context(|| format!("deleting {}", stage.display()))?;
+    }
+    let members = match unzip::extract(part, stage) {
+        Ok(m) => m,
+        Err(e) => {
+            if e.downcast_ref::<unzip::Unextractable>().is_some() {
+                let _ = fs::remove_file(part);
+            }
+            return Err(e);
+        }
+    };
+    let installed = install_unpacked(job, stage, &members, manifest_path, progress);
+    let _ = fs::remove_dir_all(stage);
+    match &installed {
+        Ok(_) => {
+            let _ = fs::remove_file(part);
+        }
+        Err(_) if !still_ours(job.rom_path, job.ph) => {
+            // A newer game version is coming: this zip is no use.
+            let _ = fs::remove_file(part);
+        }
+        Err(_) => {}
+    }
+    installed
+}
+
+/// Puts the members unpacked into `stage` in place of the placeholder. The
+/// launch member follows the plan's ruling: the one whose extension is the
+/// placeholder's, renamed to its name, or a generated m3u.
+fn install_unpacked(
+    job: &Job,
+    stage: &Path,
+    members: &[String],
+    manifest_path: &Path,
+    progress: &mut dyn Progress,
+) -> Result<Fetched> {
+    let (ph, rom_path) = (job.ph, job.rom_path);
+    let inner = rom_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("ROM path has no file name")?;
+    let want = layout::lower_ext(inner);
+    let mismatch = || anyhow!("the zip's contents don't match {inner}: run sync");
+
+    if let [only] = members {
+        if layout::lower_ext(only) != want {
+            return Err(mismatch());
+        }
+        (job.env.before_rename)();
+        if !still_ours(rom_path, ph) {
+            bail!("{} changed while downloading", rom_path.display());
+        }
+        put_in_place(&stage.join(only), rom_path, ph, job.env)?;
+        return Ok(Fetched::Ready(rom_path.to_path_buf()));
     }
 
-    let rom_path = job.rom_path;
-    (job.env.before_rename)();
-    if !still_ours(rom_path, ph) {
-        let _ = fs::remove_file(part);
-        bail!("{} changed while downloading", rom_path.display());
+    let names: Vec<&str> = members.iter().map(String::as_str).collect();
+    match layout::launch_entry(&names, &|e| e == want) {
+        Some(Launch::File(n)) if layout::lower_ext(&n) == want => {
+            if n != inner {
+                let (from, to) = (stage.join(&n), stage.join(inner));
+                // Case-only renames are fine; another member by that name is not.
+                if !n.eq_ignore_ascii_case(inner) && fs::symlink_metadata(&to).is_ok() {
+                    bail!("the zip holds both {n:?} and {inner:?}: run sync");
+                }
+                fs::rename(&from, &to)
+                    .with_context(|| format!("renaming {} to {}", from.display(), to.display()))?;
+            }
+        }
+        Some(Launch::M3u(lines)) if want == ".m3u" => {
+            fsutil::write_atomic(&stage.join(inner), layout::m3u_text(&lines).as_bytes())?;
+        }
+        _ => return Err(mismatch()),
     }
-    put_in_place(part, rom_path, ph, job.env)?;
-    Ok(Fetched::Ready(rom_path.to_path_buf()))
+
+    // A swap this game left half done (we hold its lock).
+    swap::recover(rom_path)?;
+    progress.stage("installing");
+    swap::install_dir(stage, rom_path, ph, &SwapEnv::default())?;
+    write_manifest(rom_path, manifest_path);
+    Ok(Fetched::Ready(rom_path.join(inner)))
+}
+
+/// The game is in place, whatever happens to its manifest: a missing
+/// manifest is a warning, and recovery can rebuild it from the folder.
+fn write_manifest(dir: &Path, manifest_path: &Path) {
+    let written = manifest::of_dir(dir).and_then(|m| manifest::write(manifest_path, &m));
+    if let Err(e) = written {
+        eprintln!(
+            "warning: {}: can't write the manifest: {e:#}",
+            dir.display()
+        );
+    }
 }
 
 /// A multi-file game (spec §5.1): every file into the stage folder, an m3u
@@ -357,15 +506,7 @@ fn fetch_dir(
     let stamp = stage.join(STAGE_STAMP);
     fs::remove_file(&stamp).with_context(|| format!("deleting {}", stamp.display()))?;
     swap::install_dir(stage, rom_path, ph, &SwapEnv::default())?;
-    // The game is in place now, whatever happens to its manifest: a missing
-    // manifest is a warning, and recovery can rebuild it from the folder.
-    let written = manifest::of_dir(rom_path).and_then(|m| manifest::write(manifest_path, &m));
-    if let Err(e) = written {
-        eprintln!(
-            "warning: {}: can't write the manifest: {e:#}",
-            rom_path.display()
-        );
-    }
+    write_manifest(rom_path, manifest_path);
     Ok(Fetched::Ready(rom_path.join(inner)))
 }
 

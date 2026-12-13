@@ -15,6 +15,7 @@ pub mod romm;
 pub mod state;
 pub mod swap;
 pub mod sync;
+pub mod unzip;
 
 /// The application name. Every path and user-facing string that needs it uses this.
 pub const APP: &str = "blowcart";

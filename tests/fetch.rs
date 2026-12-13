@@ -872,3 +872,119 @@ fn dir_fetch_wipes_stage_when_game_changed() {
     one.assert();
     two.assert();
 }
+
+/// A zip of `members` (name, contents), as bytes.
+fn zip_of(members: &[(&str, &[u8])]) -> Vec<u8> {
+    use std::io::Write;
+    let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, body) in members {
+        w.start_file(*name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        w.write_all(body).unwrap();
+    }
+    w.finish().unwrap().into_inner()
+}
+
+/// What `tmp/` holds besides game locks.
+fn tmp_leftovers(e: &Env) -> Vec<String> {
+    let mut v = names(&e.tmp);
+    v.retain(|n| !n.ends_with(".lock"));
+    v
+}
+
+/// Game 7 on ps2 as `Unpack`, named `name`, from `Game.zip` (file 9200).
+fn unpack_game(server: &mut mockito::Server, name: &str, zip: Vec<u8>) -> (Env, mockito::Mock) {
+    let files = vec![RF {
+        id: 9200,
+        name: "Game.zip",
+        body: zip,
+    }];
+    mock_detail(server, &files);
+    let m = mock_file(server, &files[0]);
+    (setup_layout("ps2", name, Layout::Unpack, &files), m)
+}
+
+#[test]
+fn unpack_single_member() {
+    let mut server = mockito::Server::new();
+    let iso = [7u8; 5000];
+    let (mut e, m) = unpack_game(&mut server, "Game.iso", zip_of(&[("Game.iso", &iso)]));
+    let mut p = Fake::new();
+    let r = fetch(&e.paths, &mut e.state, &client(&server), &e.rom, 0, &mut p).unwrap();
+    assert!(matches!(r, Fetched::Ready(ref x) if x == &e.rom), "{r:?}");
+    assert_eq!(fs::read(&e.rom).unwrap(), iso);
+    assert_eq!(tmp_leftovers(&e), Vec::<String>::new());
+    let row = e.state.by_rom_id(7).unwrap().unwrap();
+    assert_eq!(row.status, Status::Local);
+    m.assert();
+}
+
+#[test]
+fn unpack_multi_member() {
+    let mut server = mockito::Server::new();
+    let cue: &[u8] = b"FILE \"Game (Track 1).bin\" BINARY\nFILE \"Game (Track 2).bin\" BINARY\n";
+    let zip = zip_of(&[
+        ("Game.cue", cue),
+        ("Game (Track 1).bin", &[1u8; 300]),
+        ("Game (Track 2).bin", &[2u8; 400]),
+    ]);
+    let (mut e, m) = unpack_game(&mut server, "Game (USA).cue", zip);
+    let mut p = Fake::new();
+    let r = fetch(&e.paths, &mut e.state, &client(&server), &e.rom, 0, &mut p).unwrap();
+    let Fetched::Ready(path) = r else {
+        panic!("{r:?}")
+    };
+    assert_eq!(path, e.rom.join("Game (USA).cue"));
+    assert!(e.rom.is_dir());
+    assert_eq!(
+        sorted_names(&e.rom),
+        ["Game (Track 1).bin", "Game (Track 2).bin", "Game (USA).cue"]
+    );
+    assert_eq!(fs::read(&path).unwrap(), cue);
+    assert_eq!(
+        fs::read(e.rom.join("Game (Track 2).bin")).unwrap(),
+        [2u8; 400]
+    );
+    assert_eq!(tmp_leftovers(&e), Vec::<String>::new());
+    let row = e.state.by_rom_id(7).unwrap().unwrap();
+    assert_eq!(row.status, Status::Local);
+    let mf = manifest::read(&e.state.manifest_path(7)).unwrap().unwrap();
+    assert_eq!(mf.files.len(), 3);
+    m.assert();
+}
+
+#[test]
+fn unpack_multi_disc_writes_m3u() {
+    let mut server = mockito::Server::new();
+    let zip = zip_of(&[
+        ("Game (Disc 2).cue", b"two"),
+        ("Game (Disc 1).cue", b"one"),
+        ("Game (Disc 1).bin", &[1u8; 30]),
+        ("Game (Disc 2).bin", &[2u8; 40]),
+    ]);
+    let (mut e, _m) = unpack_game(&mut server, "Game.m3u", zip);
+    let mut p = Fake::new();
+    let r = fetch(&e.paths, &mut e.state, &client(&server), &e.rom, 0, &mut p).unwrap();
+    let Fetched::Ready(path) = r else {
+        panic!("{r:?}")
+    };
+    assert_eq!(path, e.rom.join("Game.m3u"));
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "Game (Disc 1).cue\nGame (Disc 2).cue\n"
+    );
+    assert_eq!(names(&e.rom).len(), 5);
+}
+
+#[test]
+fn unpack_unsafe_zip_fails_and_drops_it() {
+    let mut server = mockito::Server::new();
+    let zip = zip_of(&[("Game.iso", b"fine"), ("a/../../x", b"evil")]);
+    let (mut e, _m) = unpack_game(&mut server, "Game.iso", zip);
+    let mut p = Fake::new();
+    let r = fetch(&e.paths, &mut e.state, &client(&server), &e.rom, 0, &mut p);
+    assert!(r.is_err(), "{r:?}");
+    assert_eq!(tmp_leftovers(&e), Vec::<String>::new());
+    assert!(placeholder::read(&e.rom).unwrap().is_some());
+    assert_eq!(status(&e), Status::Remote);
+}
