@@ -7,7 +7,8 @@ use crate::cli;
 use crate::config::Config;
 use crate::esde::{paths, running, systems};
 use crate::progress::{mb, on_path};
-use crate::state::{State, Status};
+use crate::recover;
+use crate::state::State;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Level {
@@ -87,10 +88,15 @@ pub fn run(exe: &Path) -> Vec<Check> {
     let rows = if cli::state_path().exists() {
         match State::open(&cli::state_path()) {
             Ok(mut st) => match st.all() {
-                Ok(rows) => {
+                Ok(_) => {
                     out.push(check(Level::Ok, "state.db opens"));
-                    stale_downloads(&mut st, &rows, &paths, &mut out);
-                    rows
+                    let mut r = recover::sweep(&paths, &st);
+                    r.extend(recover::stale_downloads(&paths, &mut st, &mut |id| {
+                        romm.rom_files(id)
+                    }));
+                    out.extend(r.fixed.into_iter().map(|t| check(Level::Fixed, t)));
+                    out.extend(r.warnings.into_iter().map(|t| check(Level::Warn, t)));
+                    st.all().unwrap_or_default()
                 }
                 Err(e) => {
                     out.push(check(Level::Fail, format!("state.db: {e:#}")));
@@ -185,59 +191,23 @@ fn wrapper(
     }
 }
 
-/// Downloading rows with no live downloader: back to Remote when the file is
-/// still the placeholder, to Local when it is the real, complete file.
-fn stale_downloads(
-    st: &mut State,
-    rows: &[crate::state::GameRow],
-    paths: &paths::EsdePaths,
-    out: &mut Vec<Check>,
-) {
-    let tmp = paths.roms_dir.join(format!(".{}/tmp", crate::APP));
-    for row in rows.iter().filter(|r| r.status == Status::Downloading) {
-        if let Ok(lock) = fs::File::open(tmp.join(format!("{}.lock", row.rom_id)))
-            && lock.try_lock().is_err()
-        {
-            continue; // a download is running right now
-        }
-        let path = paths.system_dir(&row.system).join(&row.rel_path);
-        let target = match crate::placeholder::read(&path) {
-            Ok(Some(_)) => Some(Status::Remote),
-            Ok(None) if fs::metadata(&path).is_ok_and(|m| m.len() == row.size) => {
-                Some(Status::Local)
-            }
-            _ => None,
-        };
-        match target {
-            Some(s) => match st.set_status(row.rom_id, s) {
-                Ok(()) => out.push(check(
-                    Level::Fixed,
-                    format!("{} was stuck downloading; now {}", row.rel_path, s.as_str()),
-                )),
-                Err(e) => out.push(check(Level::Fail, format!("state.db: {e:#}"))),
-            },
-            None => out.push(check(
-                Level::Warn,
-                format!(
-                    "{} is marked downloading but {} is missing or incomplete; run sync or fetch it again",
-                    row.rel_path,
-                    path.display()
-                ),
-            )),
-        }
-    }
-}
-
+/// Reports what resumable downloads hold: `tmp/<id>.part` files and
+/// `tmp/<id>/` stage folders (the sweep has deleted the rest).
 fn part_files(paths: &paths::EsdePaths, out: &mut Vec<Check>) {
-    let tmp = paths.roms_dir.join(format!(".{}/tmp", crate::APP));
+    let tmp = paths.tmp_dir();
     let Ok(entries) = fs::read_dir(&tmp) else {
         return;
     };
     let (mut n, mut bytes) = (0u64, 0u64);
     for e in entries.flatten() {
-        if e.path().extension().is_some_and(|x| x == "part") {
+        let Ok(kind) = e.file_type() else { continue };
+        let path = e.path();
+        if kind.is_file() && path.extension().is_some_and(|x| x == "part") {
             n += 1;
             bytes += e.metadata().map(|m| m.len()).unwrap_or(0);
+        } else if kind.is_dir() {
+            n += 1;
+            bytes += dir_size(&path);
         }
     }
     if n > 0 {
@@ -251,4 +221,19 @@ fn part_files(paths: &paths::EsdePaths, out: &mut Vec<Check>) {
             ),
         ));
     }
+}
+
+/// Total size of the files under `dir`, not following links.
+fn dir_size(dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|e| match e.file_type() {
+            Ok(k) if k.is_dir() => dir_size(&e.path()),
+            Ok(k) if k.is_file() => e.metadata().map(|m| m.len()).unwrap_or(0),
+            _ => 0,
+        })
+        .sum()
 }

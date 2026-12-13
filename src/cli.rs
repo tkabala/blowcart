@@ -252,6 +252,18 @@ fn sync_cmd(dry_run: bool, allow_mass_removal: bool) -> Result<i32> {
     } else {
         Some(State::open(&state_path())?)
     };
+    if let Some(state) = &mut state {
+        let mut r = crate::recover::sweep(&paths, state);
+        r.extend(crate::recover::stale_downloads(&paths, state, &mut |id| {
+            romm.rom_files(id)
+        }));
+        for f in &r.fixed {
+            println!("fixed: {f}");
+        }
+        for w in &r.warnings {
+            eprintln!("warning: {w}");
+        }
+    }
     let rows = match &state {
         Some(state) => state.all()?,
         None if state_path().exists() => State::open(&state_path())?.all()?,

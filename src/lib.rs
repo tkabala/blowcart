@@ -12,6 +12,7 @@ pub mod layout;
 pub mod manifest;
 pub mod placeholder;
 pub mod progress;
+pub mod recover;
 pub mod romm;
 pub mod state;
 pub mod swap;

@@ -440,20 +440,55 @@ fn doctor_resets_stale_downloading() {
 }
 
 #[test]
-fn doctor_reports_part_files() {
+fn sync_settles_stale_downloading_and_sweeps() {
     let e = synced();
+    let mut st = state_of(&e);
+    let row = st
+        .all()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.system == "psx")
+        .unwrap();
+    st.set_status(row.rom_id, blowcart::state::Status::Downloading)
+        .unwrap();
     let tmp = e.home.path().join("Emulation/roms/.blowcart/tmp");
     fs::create_dir_all(&tmp).unwrap();
-    fs::write(tmp.join("9.part"), vec![0u8; 8 * 1024 * 1024]).unwrap();
+    fs::write(tmp.join("999999.part"), b"gone").unwrap();
+    let o = cmd(&e).arg("sync").output().unwrap();
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(
+        stdout(&o).contains("was stuck downloading; now remote"),
+        "{}",
+        stdout(&o)
+    );
+    assert!(!tmp.join("999999.part").exists());
+    assert_eq!(
+        state_of(&e).by_rom_id(row.rom_id).unwrap().unwrap().status,
+        blowcart::state::Status::Remote
+    );
+}
+
+#[test]
+fn doctor_reports_part_files() {
+    let e = synced();
+    let id = state_of(&e).all().unwrap()[0].rom_id;
+    let tmp = e.home.path().join("Emulation/roms/.blowcart/tmp");
+    fs::create_dir_all(tmp.join(id.to_string())).unwrap();
+    fs::write(tmp.join(format!("{id}.part")), vec![0u8; 6 * 1024 * 1024]).unwrap();
+    fs::write(tmp.join(format!("{id}/a.bin")), vec![0u8; 2 * 1024 * 1024]).unwrap();
+    // No game 999999: swept.
+    fs::write(tmp.join("999999.part"), b"gone").unwrap();
     let o = cmd(&e).arg("doctor").output().unwrap();
     assert!(
         stdout(&o).contains(&format!(
-            "warn: 1 unfinished download (8.0 MB) in {}",
+            "warn: 2 unfinished downloads (8.0 MB) in {}",
             tmp.display()
         )),
         "{}",
         stdout(&o)
     );
+    assert!(stdout(&o).contains("fixed: deleted "), "{}", stdout(&o));
+    assert!(!tmp.join("999999.part").exists());
 }
 
 #[test]

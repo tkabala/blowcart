@@ -41,6 +41,25 @@ pub enum Recovered {
     Finished,
     /// A `.blowcart-new` beside the placeholder was deleted.
     Discarded,
+    /// A `.blowcart-new` beside the placeholder went back to the stage
+    /// folder, so the next download resumes from it.
+    Unstaged,
+}
+
+/// Marks what game version a stage folder holds (`tmp/<id>/.blowcart-stage`).
+/// It travels with the folder through the swap and is deleted once the
+/// folder is in place.
+pub const STAGE_STAMP: &str = ".blowcart-stage";
+
+/// Deletes the stage stamp from an installed folder, if it is there.
+pub fn remove_stamp(dest: &Path) -> Result<()> {
+    let stamp = dest.join(STAGE_STAMP);
+    match fs::symlink_metadata(&stamp) {
+        Ok(m) if m.is_file() => {
+            fs::remove_file(&stamp).with_context(|| format!("deleting {}", stamp.display()))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// `<dest>.blowcart-new`, beside `dest`.
@@ -151,12 +170,14 @@ fn copy_into(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Finishes or undoes a swap at `dest` that was interrupted (spec §5.1). Never
-/// deletes anything but a `.blowcart-old` placeholder or a `.blowcart-new`
-/// beside a placeholder; any other mix is an error naming the path. Call it
+/// Finishes or undoes a swap at `dest` that was interrupted (spec §5.1). A
+/// `.blowcart-new` beside the placeholder goes back to `stage` (the game's
+/// `tmp/<id>/`) when there is nothing there, and is deleted otherwise. Never
+/// deletes anything but a `.blowcart-old` placeholder or such a
+/// `.blowcart-new`; any other mix is an error naming the path. Call it
 /// holding the game's lock (`fsutil::try_game_lock`): a swap in progress
 /// looks just like an interrupted one.
-pub fn recover(dest: &Path) -> Result<Recovered> {
+pub fn recover(dest: &Path, stage: &Path) -> Result<Recovered> {
     let new = new_path(dest);
     let old = old_path(dest);
     let exists = |p: &Path| fs::symlink_metadata(p).is_ok();
@@ -179,6 +200,9 @@ pub fn recover(dest: &Path) -> Result<Recovered> {
         // Stopped before step 5: the folder is in place.
         (false, true, true) if old_is_ours() => {
             fs::remove_file(&old).with_context(|| format!("deleting {}", old.display()))?;
+            if dest.is_dir() {
+                remove_stamp(dest)?;
+            }
             Ok(Recovered::Finished)
         }
         // Stopped before step 4: finish it.
@@ -186,10 +210,22 @@ pub fn recover(dest: &Path) -> Result<Recovered> {
             fs::rename(&new, dest)
                 .with_context(|| format!("renaming {} to {}", new.display(), dest.display()))?;
             fs::remove_file(&old).with_context(|| format!("deleting {}", old.display()))?;
+            remove_stamp(dest)?;
             Ok(Recovered::Finished)
         }
-        // Stopped before step 3: the placeholder still stands.
+        // Stopped before step 3: the placeholder still stands. The staged
+        // files are kept for the next download when nothing is staged.
         (true, false, true) if placeholder::is_placeholder(dest) => {
+            if new.is_dir() && !exists(stage) {
+                if let Some(parent) = stage.parent() {
+                    fs::create_dir_all(parent)
+                        .with_context(|| format!("creating {}", parent.display()))?;
+                }
+                move_dir(&new, stage, &SwapEnv::default()).with_context(|| {
+                    format!("moving {} back to {}", new.display(), stage.display())
+                })?;
+                return Ok(Recovered::Unstaged);
+            }
             fs::remove_dir_all(&new).with_context(|| format!("deleting {}", new.display()))?;
             Ok(Recovered::Discarded)
         }
@@ -345,11 +381,18 @@ mod tests {
         assert_eq!(fs::read_to_string(&old).unwrap(), "real");
     }
 
+    fn stage_of(dest: &Path) -> PathBuf {
+        dest.parent().unwrap().parent().unwrap().join("tmp/7")
+    }
+
     #[test]
     fn recover_only_old() {
         let (_root, _staged, dest) = setup();
         fs::rename(&dest, old_path(&dest)).unwrap();
-        assert_eq!(recover(&dest).unwrap(), Recovered::RolledBack);
+        assert_eq!(
+            recover(&dest, &stage_of(&dest)).unwrap(),
+            Recovered::RolledBack
+        );
         assert_eq!(placeholder::read(&dest).unwrap(), Some(ph(100)));
         assert!(!old_path(&dest).exists());
     }
@@ -360,7 +403,10 @@ mod tests {
         let (_root, staged, dest) = setup();
         fs::rename(&dest, old_path(&dest)).unwrap();
         fs::rename(&staged, &dest).unwrap();
-        assert_eq!(recover(&dest).unwrap(), Recovered::Finished);
+        assert_eq!(
+            recover(&dest, &stage_of(&dest)).unwrap(),
+            Recovered::Finished
+        );
         assert_installed(&staged, &dest);
     }
 
@@ -369,17 +415,45 @@ mod tests {
         let (_root, staged, dest) = setup();
         fs::rename(&staged, new_path(&dest)).unwrap();
         fs::rename(&dest, old_path(&dest)).unwrap();
-        assert_eq!(recover(&dest).unwrap(), Recovered::Finished);
+        assert_eq!(
+            recover(&dest, &stage_of(&dest)).unwrap(),
+            Recovered::Finished
+        );
         assert_installed(&staged, &dest);
     }
 
     #[test]
-    fn recover_new_with_placeholder() {
+    fn recover_new_with_placeholder_unstages() {
         let (_root, staged, dest) = setup();
         fs::rename(&staged, new_path(&dest)).unwrap();
-        assert_eq!(recover(&dest).unwrap(), Recovered::Discarded);
+        assert_eq!(staged, stage_of(&dest));
+        assert_eq!(recover(&dest, &staged).unwrap(), Recovered::Unstaged);
         assert!(!new_path(&dest).exists());
+        assert_eq!(fs::read_to_string(staged.join("sub/b.bin")).unwrap(), "bin");
         assert_eq!(placeholder::read(&dest).unwrap(), Some(ph(100)));
+    }
+
+    #[test]
+    fn recover_new_with_placeholder_and_stage_discards() {
+        let (_root, staged, dest) = setup();
+        fs::rename(&staged, new_path(&dest)).unwrap();
+        fs::create_dir_all(&staged).unwrap();
+        fs::write(staged.join("x.part"), "newer").unwrap();
+        assert_eq!(recover(&dest, &staged).unwrap(), Recovered::Discarded);
+        assert!(!new_path(&dest).exists());
+        assert_eq!(fs::read_to_string(staged.join("x.part")).unwrap(), "newer");
+        assert_eq!(placeholder::read(&dest).unwrap(), Some(ph(100)));
+    }
+
+    #[test]
+    fn recover_finished_drops_stamp() {
+        let (_root, staged, dest) = setup();
+        fs::write(staged.join(STAGE_STAMP), "x 1\n").unwrap();
+        fs::rename(&staged, new_path(&dest)).unwrap();
+        fs::rename(&dest, old_path(&dest)).unwrap();
+        assert_eq!(recover(&dest, &staged).unwrap(), Recovered::Finished);
+        assert_installed(&staged, &dest);
+        assert!(!dest.join(STAGE_STAMP).exists());
     }
 
     #[test]
@@ -388,7 +462,7 @@ mod tests {
         fs::rename(&staged, new_path(&dest)).unwrap();
         fs::remove_file(&dest).unwrap();
         fs::create_dir(&dest).unwrap();
-        let err = recover(&dest).unwrap_err().to_string();
+        let err = recover(&dest, &stage_of(&dest)).unwrap_err().to_string();
         assert!(err.contains("Game.m3u.blowcart-new"), "{err}");
         assert!(new_path(&dest).join("a.cue").exists());
     }
@@ -396,7 +470,10 @@ mod tests {
     #[test]
     fn recover_nothing() {
         let (_root, _staged, dest) = setup();
-        assert_eq!(recover(&dest).unwrap(), Recovered::Nothing);
+        assert_eq!(
+            recover(&dest, &stage_of(&dest)).unwrap(),
+            Recovered::Nothing
+        );
         assert_eq!(placeholder::read(&dest).unwrap(), Some(ph(100)));
     }
 }

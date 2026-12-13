@@ -20,6 +20,7 @@ use crate::fetch::{self, Fetched};
 use crate::fsutil;
 use crate::placeholder::{self, Placeholder};
 use crate::progress::{self, Progress, StderrProgress};
+use crate::recover;
 use crate::state::{GameRow, State, Status};
 use crate::swap;
 
@@ -100,7 +101,53 @@ fn recover_swap(rom: &Path) {
         .find_map(|p| placeholder::read(p).ok().flatten());
     let Some(ph) = ph else { return };
     if let Ok(Some(_lock)) = fsutil::try_game_lock(&paths, ph.rom_id) {
-        let _ = swap::recover(rom);
+        let _ = swap::recover(rom, &paths.stage_dir(ph.rom_id));
+    }
+}
+
+/// Settles the launched game when its row is stuck `downloading` and no
+/// download runs (spec §7). RomM is only asked for a folder with no
+/// manifest; when it can't be reached the row stays as it is. Best effort:
+/// problems are warnings and the launch goes on.
+fn settle_launched(rom: &Path) {
+    let db = state_path();
+    if !db.exists() {
+        return;
+    }
+    let Ok(paths) = esde_paths() else { return };
+    let row = State::open_readonly(&db)
+        .or_else(|_| State::open(&db))
+        .ok()
+        .and_then(|state| row_for_path(&state, &paths, rom));
+    let Some(row) = row.filter(|r| r.status == Status::Downloading) else {
+        return;
+    };
+    let Ok(mut state) = State::open(&db) else {
+        return;
+    };
+    let _ = state.set_busy_timeout(Duration::from_millis(500));
+    let mut romm = None;
+    let mut files = |id| {
+        if romm.is_none() {
+            romm = Some(connect()?.1);
+        }
+        romm.as_ref().expect("just set").rom_files(id)
+    };
+    match recover::settle(&paths, &mut state, &row, &mut files) {
+        Ok(Some(s)) => eprintln!(
+            "{}: {}/{} was stuck downloading; now {}",
+            crate::APP,
+            row.system,
+            row.rel_path,
+            s.as_str()
+        ),
+        Ok(None) => {}
+        Err(e) => eprintln!(
+            "{}: warning: {}/{} stays downloading: {e:#}",
+            crate::APP,
+            row.system,
+            row.rel_path
+        ),
     }
 }
 
@@ -176,6 +223,7 @@ fn exec(cmd: &[OsString]) -> i32 {
 
 pub fn run(rom: &Path, cmd: &[OsString]) -> i32 {
     recover_swap(rom);
+    settle_launched(rom);
     let ph = match placeholder::read(rom) {
         Ok(None) => {
             return match fast_path_lookup(rom) {
@@ -185,6 +233,20 @@ pub fn run(rom: &Path, cmd: &[OsString]) -> i32 {
                     code
                 }
                 None => exec(cmd),
+            };
+        }
+        // A folder game we installed, reached by the folder's own path (the
+        // placeholder's, before recovery finished the swap): run its inner
+        // file.
+        Err(_) if rom.is_dir() => {
+            let inner = rom.file_name().map(|n| rom.join(n));
+            return match (fast_path_lookup(rom), inner) {
+                (Some(row), Some(inner)) if row.status == Status::Local && inner.is_file() => {
+                    let code = spawn_wait(&substitute(cmd, rom, &inner));
+                    record_last_played(row.rom_id);
+                    code
+                }
+                _ => exec(cmd),
             };
         }
         // Unreadable or missing: not ours to judge, let the emulator say so.

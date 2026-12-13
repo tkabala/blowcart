@@ -655,3 +655,93 @@ fn launch_recovers_interrupted_swap() {
     assert!(!psx.join("Game.m3u.blowcart-old").exists());
     assert_eq!(e.row_now().status, Status::Local);
 }
+
+/// A swap stopped after step 3 of a launch: the next launch (ES-DE passes the
+/// placeholder's path) finishes it, settles the row by its manifest and runs
+/// the inner file, without RomM.
+#[test]
+fn launch_after_finished_swap_runs_inner_file() {
+    let e = Env::new();
+    let psx = psx_dir(&e);
+    let rom = psx.join("Game.m3u");
+    let new = psx.join("Game.m3u.blowcart-new");
+    fs::create_dir_all(&new).unwrap();
+    fs::write(new.join("Game.m3u"), "Game.cue\n").unwrap();
+    fs::write(new.join("Game.cue"), "cue!").unwrap();
+    fs::write(new.join("Game.bin"), "bin").unwrap();
+    let m = blowcart::manifest::of_dir(&new).unwrap();
+    fs::write(new.join(".blowcart-stage"), "- 7\n").unwrap();
+    folder_placeholder(&psx.join("Game.m3u.blowcart-old"));
+    let mut st = State::open(&e.state_path()).unwrap();
+    st.upsert(&folder_row(Layout::M3uDir, Status::Downloading, "Game.m3u"))
+        .unwrap();
+    blowcart::manifest::write(&st.manifest_path(7), &m).unwrap();
+    drop(st);
+    let mut server = mockito::Server::new();
+    let none = server.mock("GET", mockito::Matcher::Any).expect(0).create();
+    e.config(&server.url());
+    let out = e.h().join("out");
+    let o = e
+        .cmd()
+        .arg("launch")
+        .arg(&rom)
+        .arg("--")
+        .args(args_script(&out))
+        .arg(&rom)
+        .output()
+        .unwrap();
+    assert_eq!(
+        o.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&out).unwrap(),
+        format!("{}|", rom.join("Game.m3u").display())
+    );
+    assert!(!new.exists());
+    assert!(!rom.join(".blowcart-stage").exists());
+    let row = e.row_now();
+    assert_eq!(row.status, Status::Local);
+    assert!(row.last_played.is_some());
+    none.assert();
+}
+
+/// A row stuck `downloading` whose folder has no manifest and RomM is down:
+/// the launch warns and runs the game anyway.
+#[test]
+fn launch_settle_without_romm_still_runs() {
+    let e = Env::new();
+    let psx = psx_dir(&e);
+    let rom = psx.join("Game.m3u");
+    fs::create_dir_all(&rom).unwrap();
+    fs::write(rom.join("Game.m3u"), "Game.cue\n").unwrap();
+    State::open(&e.state_path())
+        .unwrap()
+        .upsert(&folder_row(Layout::M3uDir, Status::Downloading, "Game.m3u"))
+        .unwrap();
+    e.config("http://127.0.0.1:9");
+    let inner = rom.join("Game.m3u");
+    let out = e.h().join("out");
+    let o = e
+        .cmd()
+        .arg("launch")
+        .arg(&inner)
+        .arg("--")
+        .args(args_script(&out))
+        .arg(&inner)
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(3));
+    assert_eq!(
+        fs::read_to_string(&out).unwrap(),
+        format!("{}|", inner.display())
+    );
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("stays downloading"),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(e.row_now().status, Status::Downloading);
+}

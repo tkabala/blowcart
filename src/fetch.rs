@@ -16,7 +16,7 @@ use crate::placeholder::{self, Placeholder};
 use crate::progress::Progress;
 use crate::romm::{Download, Flow, RomFile, Romm};
 use crate::state::{Layout, State, Status};
-use crate::swap::{self, SwapEnv};
+use crate::swap::{self, STAGE_STAMP, SwapEnv};
 use crate::sync::safe_name;
 use crate::unzip;
 
@@ -93,6 +93,16 @@ pub fn fetch_with(
         .file_name()
         .and_then(|n| n.to_str())
         .context("ROM path has no file name")?;
+
+    // Before our own lock: a stray copy beside a part is only deleted while
+    // no game's lock is held.
+    let swept = crate::recover::sweep(paths, state);
+    for f in &swept.fixed {
+        eprintln!("{}: fixed: {f}", crate::APP);
+    }
+    for w in &swept.warnings {
+        eprintln!("{}: warning: {w}", crate::APP);
+    }
 
     let tmp = paths.tmp_dir();
     let Some(_lock) = fsutil::try_game_lock(paths, ph.rom_id)
@@ -428,7 +438,7 @@ fn install_unpacked(
     }
 
     // A swap this game left half done (we hold its lock).
-    swap::recover(rom_path)?;
+    swap::recover(rom_path, stage)?;
     progress.stage("installing");
     swap::install_dir(stage, rom_path, ph, &SwapEnv::default())?;
     write_manifest(rom_path, manifest_path);
@@ -481,7 +491,7 @@ fn fetch_dir(
     }
 
     // A swap this game left half done (we hold its lock).
-    swap::recover(rom_path)?;
+    swap::recover(rom_path, stage)?;
     prepare_stage(stage, ph, &files)?;
     let size_of = |p: &Path| fs::metadata(p).ok().map(|m| m.len());
     let finished = |f: &RomFile| size_of(&stage.join(&f.file_name)) == Some(f.file_size_bytes);
@@ -554,15 +564,15 @@ fn fetch_dir(
     }
 
     progress.stage("installing");
-    let stamp = stage.join(STAGE_STAMP);
-    fs::remove_file(&stamp).with_context(|| format!("deleting {}", stamp.display()))?;
+    // The stamp travels with the folder, so a swap undone by recovery leaves
+    // a stage the next download can resume from.
     swap::install_dir(stage, rom_path, ph, &SwapEnv::default())?;
+    if let Err(e) = swap::remove_stamp(rom_path) {
+        eprintln!("warning: {e:#}");
+    }
     write_manifest(rom_path, manifest_path);
     Ok(Fetched::Ready(rom_path.join(inner)))
 }
-
-/// Marks what game version a stage folder holds (`tmp/<id>/.blowcart-stage`).
-const STAGE_STAMP: &str = ".blowcart-stage";
 
 fn stamp_text(ph: &Placeholder) -> String {
     format!("{} {}\n", ph.sha1.as_deref().unwrap_or("-"), ph.size)
@@ -609,7 +619,8 @@ fn still_ours(rom_path: &Path, ph: &Placeholder) -> bool {
     matches!(placeholder::read(rom_path), Ok(Some(p)) if p == *ph)
 }
 
-fn verify(part: &Path, size: u64, sha1: Option<&str>) -> Result<()> {
+/// `part` has `size` bytes and, when given, that SHA-1.
+pub(crate) fn verify(part: &Path, size: u64, sha1: Option<&str>) -> Result<()> {
     let len = fs::metadata(part)?.len();
     if len != size {
         bail!("size mismatch: got {len} bytes, expected {size}");

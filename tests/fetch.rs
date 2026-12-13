@@ -1108,3 +1108,55 @@ fn launch_below_floor_still_downloads() {
     assert_eq!(fs::read(&e.rom).unwrap(), BODY);
     assert!(!p.stages.iter().any(|s| s.starts_with("Freeing")));
 }
+
+/// A swap stopped after step 1 (the folder beside the placeholder): the next
+/// fetch resumes from the staged files instead of downloading them again.
+#[test]
+fn dir_fetch_resumes_after_swap_stopped_at_step_1() {
+    let mut server = mockito::Server::new();
+    let files = two_discs();
+    let detail = mock_detail(&mut server, &files).expect(2);
+    let mocks: Vec<_> = files
+        .iter()
+        .map(|f| mock_file(&mut server, f).expect(1))
+        .collect();
+    let mut e = psx_game(&files);
+    let mut p = Fake::new();
+    fetch(&e.paths, &mut e.state, &client(&server), &e.rom, 0, &mut p).unwrap();
+
+    // Put the disk back as a crash after step 1 leaves it: the staged folder
+    // (with its stamp, `<sha1 or -> <size>`) beside the placeholder.
+    let size: u64 = files.iter().map(|f| f.body.len() as u64).sum();
+    let new = e.paths.system_dir("psx").join("Game.m3u.blowcart-new");
+    fs::rename(&e.rom, &new).unwrap();
+    fs::write(new.join(".blowcart-stage"), format!("- {size}\n")).unwrap();
+    let ph = Placeholder {
+        rom_id: 7,
+        sha1: None,
+        size,
+    };
+    placeholder::write(&e.rom, &ph).unwrap();
+    e.state.set_status(7, Status::Downloading).unwrap();
+    fs::remove_file(e.state.manifest_path(7)).unwrap();
+
+    let r = fetch(&e.paths, &mut e.state, &client(&server), &e.rom, 0, &mut p).unwrap();
+    assert!(matches!(r, Fetched::Ready(_)), "{r:?}");
+    for m in mocks {
+        m.assert();
+    }
+    detail.assert();
+    assert!(!new.exists());
+    assert_eq!(
+        sorted_names(&e.rom),
+        [
+            "Game (Disc 1).bin",
+            "Game (Disc 1).cue",
+            "Game (Disc 2).bin",
+            "Game (Disc 2).cue",
+            "Game.m3u"
+        ]
+    );
+    assert_eq!(status(&e), Status::Local);
+    let m = manifest::read(&e.state.manifest_path(7)).unwrap().unwrap();
+    assert_eq!(m.files.len(), 5);
+}
