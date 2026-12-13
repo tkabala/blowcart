@@ -105,7 +105,10 @@ pub fn choose(
             }
             let names: Vec<&str> = members.iter().map(|m| m.name.as_str()).collect();
             match launch_entry(&names, &|e| exts.contains(e)) {
-                Some(Launch::File(n)) => chosen(Layout::Unpack, &format!("{stem}{}", ext_of(&n))),
+                Some(Launch::File(n)) if lists(exts, ext_of(&n)) => {
+                    chosen(Layout::Unpack, &format!("{stem}{}", ext_of(&n)))
+                }
+                Some(Launch::File(_)) => Err(SkipReason::NoLaunchFile),
                 Some(Launch::M3u(_)) if exts.contains(".m3u") => {
                     chosen(Layout::Unpack, &format!("{stem}.m3u"))
                 }
@@ -421,6 +424,40 @@ mod tests {
         assert!(needs_files(&rom("G.zip"), Some(&exts(&[".sfc"]))));
         assert!(!needs_files(&rom("G.zip"), Some(&exts(&[".zip"]))));
         assert!(!needs_files(&rom("G.sfc"), None));
+    }
+
+    #[test]
+    fn multi_member_launch_ext_must_be_listed() {
+        let z = rom("G.zip");
+        let f = zip_file(&["G.cue", "G.bin"]);
+        assert_eq!(
+            choose(&z, Some(&f), Some(&exts(&[".bin"]))),
+            Err(SkipReason::NoLaunchFile)
+        );
+    }
+
+    #[test]
+    fn edge_cases() {
+        let mut n = rom("Folder");
+        n.has_nested_single_file = true;
+        assert_eq!(choose(&n, Some(&[]), None), Err(SkipReason::NoLaunchFile));
+        let two = files(&["a.sfc", "b.sfc"]);
+        assert_eq!(choose(&n, Some(&two), None), Err(SkipReason::NoLaunchFile));
+        let z = rom("Game.zip");
+        let e = exts(&[".cue", ".m3u"]);
+        assert_eq!(
+            choose(&z, Some(&zip_file(&["G.CUE", "G.bin"])), Some(&e)),
+            c(Layout::Unpack, "Game.CUE")
+        );
+        assert_eq!(
+            choose(&z, Some(&zip_file(&["a.cue", "b.cue", "x.m3u"])), Some(&e)),
+            c(Layout::Unpack, "Game.m3u")
+        );
+        assert_eq!(
+            choose(&multi("G"), None, Some(&exts(&[".m3u"]))),
+            Err(SkipReason::NoLaunchFile)
+        );
+        assert_eq!(natural_cmp("Disc 02", "Disc 10"), Ordering::Less);
     }
 
     #[test]
