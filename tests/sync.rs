@@ -105,12 +105,12 @@ fn multi_skipped() {
             Action::Skip {
                 rom_id: 1,
                 path: "snes/Multi".into(),
-                reason: SkipReason::MultiFile
+                reason: SkipReason::NoM3u
             },
             Action::Skip {
                 rom_id: 2,
                 path: "snes/Nested".into(),
-                reason: SkipReason::MultiFile
+                reason: SkipReason::NoM3u
             },
         ]
     );
@@ -569,7 +569,7 @@ fn sync_twice_settles() {
         (first.created, first.linked, first.updated, first.removed),
         (2, 0, 0, 0)
     );
-    assert_eq!(first.skipped.get(&SkipReason::MultiFile), Some(&1));
+    assert_eq!(first.skipped.get(&SkipReason::NoM3u), Some(&1));
     assert!(first.warnings.is_empty(), "{:?}", first.warnings);
 
     let roms = e.home.path().join("Emulation/roms/snes");

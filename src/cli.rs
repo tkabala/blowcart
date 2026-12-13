@@ -353,7 +353,11 @@ fn print_summary(s: &Summary) {
     );
     for (reason, n) in &s.skipped {
         let why = match reason {
-            SkipReason::MultiFile => "multi-file, M3",
+            SkipReason::NoM3u => "multi-file, system has no .m3u",
+            SkipReason::UnknownArchive => "zip without a member list",
+            SkipReason::NeedsUnpack => "7z/rar, not unpacked",
+            SkipReason::NoLaunchFile => "no file to launch",
+            SkipReason::UnknownSystem => "system's extension list unreadable",
             SkipReason::NameCollision => "name collision",
             SkipReason::BadName => "bad file name",
         };

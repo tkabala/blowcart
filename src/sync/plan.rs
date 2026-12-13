@@ -70,10 +70,19 @@ impl Action {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SkipReason {
-    MultiFile,
     NameCollision,
     /// RomM's file name isn't a single plain path component.
     BadName,
+    /// Multi-file game, but the system has no `.m3u`.
+    NoM3u,
+    /// A zip RomM hasn't listed the members of.
+    UnknownArchive,
+    /// A 7z/rar the system can't read, and we don't unpack.
+    NeedsUnpack,
+    /// Nothing in the game to launch.
+    NoLaunchFile,
+    /// The system's extension list couldn't be read.
+    UnknownSystem,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,7 +155,7 @@ pub fn plan(remote: &[RemoteGame], state: &[GameRow], fs: &dyn Fs) -> Vec<Action
     for game in remote {
         let rom = &game.rom;
         let reason = if rom.has_multiple_files || rom.has_nested_single_file {
-            Some(SkipReason::MultiFile)
+            Some(SkipReason::NoM3u)
         } else if !safe_name(&rom.fs_name) {
             Some(SkipReason::BadName)
         } else {

@@ -178,7 +178,10 @@ fn sync_creates_then_settles() {
     assert!(o.status.success(), "{}", stderr(&o));
     let out = stdout(&o);
     assert!(out.contains("created: 3"), "{out}");
-    assert!(out.contains("skipped (multi-file, M3): 1"), "{out}");
+    assert!(
+        out.contains("skipped (multi-file, system has no .m3u): 1"),
+        "{out}"
+    );
     assert!(
         out.contains("unmapped platform: Vectrex (vectrex-xyz)"),
         "{out}"

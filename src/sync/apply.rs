@@ -54,7 +54,11 @@ pub fn skip_warning(action: &Action) -> Option<String> {
         return None;
     };
     match reason {
-        SkipReason::MultiFile => None,
+        SkipReason::NoM3u
+        | SkipReason::UnknownArchive
+        | SkipReason::NeedsUnpack
+        | SkipReason::NoLaunchFile
+        | SkipReason::UnknownSystem => None,
         SkipReason::NameCollision => Some(format!(
             "{path}: skipped (name collision), another RomM game has the same file name"
         )),
