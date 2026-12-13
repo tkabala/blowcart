@@ -122,7 +122,8 @@ Free space is measured on the filesystem of the game's system folder, so an SD c
 - **Never evicted:** pinned games, the `protect` id (the game being launched), `linked-local`, `downloading`, and games whose lock is held. A held lock is checked by the caller.
 - **Order:** oldest `last_played` first. Games never played sort by `local_since`, among themselves and against `last_played`.
 - **Stops** as soon as `free + freed - needed >= min_free`.
-- **Not enough:** if evicting every candidate still falls short, it returns an error with the space needed and the space free, and nothing is evicted.
+- **Floor out of reach:** if evicting every candidate still leaves less than `min_free`, but the download fits (`free + freed >= needed`), every candidate is evicted and the download goes ahead. The floor only drives eviction (decided 2026-12-13).
+- **Not enough:** only when the download doesn't fit even after evicting every candidate (`free + freed < needed`) does it return an error with the space needed and the space free, and nothing is evicted.
 
 **Evicting a `local` game:**
 1. Take its lock.
@@ -168,7 +169,7 @@ This runs in `doctor` and `sync`, and for the launched game in `launch`.
 
 | Situation | Behaviour |
 |---|---|
-| Not enough space even after evicting every candidate | Error with the space needed and free. Nothing is evicted. |
+| The download doesn't fit even after evicting every candidate | Error with the space needed and free. Nothing is evicted. |
 | A zip contains an unsafe entry | Refused, the staging folder deleted, error shown |
 | One file fails its check twice | Error. The other finished `.part` files are kept for resuming. |
 | The placeholder changed during the download | As in M2: the swap is refused and the staged files are kept |
