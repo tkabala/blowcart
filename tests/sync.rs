@@ -4,10 +4,11 @@ use std::path::Path;
 
 use blowcart::config::{BaseUrl, EsdeOverrides};
 use blowcart::esde::paths::discover;
+use blowcart::esde::systems;
 use blowcart::romm::{Rom, Romm};
 use blowcart::state::{GameRow, Layout, State, Status};
 use blowcart::sync::{
-    Action, FileKind, Fs, RealFs, RemoteGame, SkipReason, apply, plan, removal_guard,
+    Action, FileKind, Fs, RealFs, RemoteGame, SkipReason, apply, plan, removal_guard, resolve,
 };
 
 // ---- plan ----------------------------------------------------------------
@@ -48,10 +49,7 @@ fn rom(id: u64, fs_name: &str) -> Rom {
 }
 
 fn game(id: u64, fs_name: &str) -> RemoteGame {
-    RemoteGame {
-        rom: rom(id, fs_name),
-        system: "snes".into(),
-    }
+    RemoteGame::plain(rom(id, fs_name), "snes".into())
 }
 
 fn row(id: u64, rel: &str, status: Status) -> GameRow {
@@ -93,11 +91,11 @@ fn real_file_is_linked_not_overwritten() {
 }
 
 #[test]
-fn multi_skipped() {
+fn resolved_skips_are_planned_as_skips() {
     let mut g = game(1, "Multi");
-    g.rom.has_multiple_files = true;
+    g.skip = Some(SkipReason::NoM3u);
     let mut n = game(2, "Nested");
-    n.rom.has_nested_single_file = true;
+    n.skip = Some(SkipReason::NoM3u);
     let a = plan(&[g, n], &[], &FakeFs::default());
     assert_eq!(
         a,
@@ -355,11 +353,12 @@ fn unsafe_names_are_skipped() {
         "x/",
         "a\0b",
     ];
-    let remote: Vec<_> = names
+    let roms: Vec<_> = names
         .iter()
         .enumerate()
-        .map(|(i, n)| game(i as u64 + 1, n))
+        .map(|(i, n)| (rom(i as u64 + 1, n), "snes".to_string()))
         .collect();
+    let remote = resolve(roms, &[], &HashMap::new(), &mut |_| unreachable!()).unwrap();
     let a = plan(&remote, &[], &FakeFs::default());
     assert_eq!(a.len(), names.len());
     for action in &a {
@@ -444,9 +443,9 @@ fn removal_guard_allows_normal_churn() {
 fn skipped_known_game_keeps_its_row() {
     let r = row(1, "A.sfc", Status::Local);
     let mut g = game(1, "A.sfc");
-    g.rom.has_nested_single_file = true;
+    g.skip = Some(SkipReason::NoLaunchFile);
     let mut bad = game(2, "../B.sfc");
-    bad.rom.id = 2;
+    bad.skip = Some(SkipReason::BadName);
     let r2 = row(2, "B.sfc", Status::Remote);
     let a = plan(&[g, bad], &[r, r2], &FakeFs::default());
     assert!(a.iter().all(|x| matches!(x, Action::Skip { .. })), "{a:?}");
@@ -519,6 +518,21 @@ fn env() -> Env {
         .with_body(include_str!("fixtures/romm/roms_page2.json"))
         .create();
     server
+        .mock("GET", "/api/roms/103")
+        .with_body(detail_body(
+            &["Multi (Disc 1).cue", "Multi (Disc 2).cue"],
+            None,
+        ))
+        .create();
+    // ES-DE's built-in systems as the custom file: the extension lists.
+    let custom = home.path().join("ES-DE/custom_systems");
+    fs::create_dir_all(&custom).unwrap();
+    fs::write(
+        custom.join("es_systems.xml"),
+        include_str!("fixtures/esde/es_systems_builtin_linux.xml"),
+    )
+    .unwrap();
+    server
         .mock("GET", "/assets/romm/resources/roms/2/101/cover/big.png")
         .match_query(mockito::Matcher::Any)
         .with_body(b"PNGDATA")
@@ -536,17 +550,48 @@ fn romm(e: &Env) -> Romm {
         .with_page_size(2)
 }
 
+/// A game detail with `files` (ids 9001, 9002, ...); the first file gets
+/// `members` as its archive members.
+fn detail_body(files: &[&str], members: Option<&[&str]>) -> String {
+    let files: Vec<serde_json::Value> = files
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let members = (i == 0).then_some(members).flatten().map(|m| {
+                m.iter()
+                    .map(|n| serde_json::json!({"name": n, "size": 10, "sha1_hash": null}))
+                    .collect::<Vec<_>>()
+            });
+            serde_json::json!({
+                "id": 9001 + i as u64,
+                "file_name": name,
+                "file_size_bytes": 10,
+                "sha1_hash": null,
+                "archive_members": members,
+            })
+        })
+        .collect();
+    serde_json::json!({ "files": files }).to_string()
+}
+
+/// `roms` in `system`, resolved against the temp ES-DE's extension lists,
+/// the state and RomM's game details, as `sync` does.
+fn resolve_as(e: &Env, roms: Vec<Rom>, system: &str) -> Vec<RemoteGame> {
+    let paths = discover(e.home.path(), &EsdeOverrides::default()).unwrap();
+    let rows = State::open(&e.home.path().join("state.db"))
+        .unwrap()
+        .all()
+        .unwrap();
+    let ov = EsdeOverrides::default();
+    let (exts, _) = systems::extensions(&paths, e.home.path(), &ov, &[system.to_string()]);
+    let romm = romm(e);
+    let roms = roms.into_iter().map(|r| (r, system.to_string())).collect();
+    resolve(roms, &rows, &exts, &mut |id| romm.rom_files(id)).unwrap()
+}
+
 /// The fixture's games, as if their platform mapped to `system`.
 fn remote_as(e: &Env, system: &str) -> Vec<RemoteGame> {
-    romm(e)
-        .roms(2)
-        .unwrap()
-        .into_iter()
-        .map(|rom| RemoteGame {
-            rom,
-            system: system.into(),
-        })
-        .collect()
+    resolve_as(e, romm(e).roms(2).unwrap(), system)
 }
 
 fn sync_with(e: &Env, remote: &[RemoteGame]) -> blowcart::sync::Summary {
@@ -908,6 +953,7 @@ fn vacated_and_renamed_games_move_their_cover() {
     // A rename in RomM.
     let mut renamed = remote_as(&e, "sfc");
     renamed[0].rom.fs_name = "Chrono Trigger (Renamed).sfc".into();
+    renamed[0].name = renamed[0].rom.fs_name.clone();
     sync_with(&e, &renamed);
     assert!(!moved.exists());
     assert!(cover_of(&e, "sfc", "Chrono Trigger (Renamed)").exists());
@@ -947,6 +993,7 @@ fn rename_onto_real_file_removes_old_placeholder() {
     fs::write(snes.join("B.sfc"), b"real").unwrap();
     let mut remote = remote_as(&e, "snes");
     remote[0].rom.fs_name = "B.sfc".into();
+    remote[0].name = remote[0].rom.fs_name.clone();
 
     sync_with(&e, &remote);
 
@@ -976,6 +1023,7 @@ fn relink_onto_gone_linked_file_creates_placeholder() {
     remote.truncate(1);
     remote[0].rom.id = 2;
     remote[0].rom.fs_name = "A.sfc".into();
+    remote[0].name = remote[0].rom.fs_name.clone();
 
     sync_with(&e, &remote);
 
@@ -996,6 +1044,7 @@ fn a_cover_shared_by_two_games_survives_one_leaving() {
     let mut twin = remote[0].clone();
     twin.rom.id = 500;
     twin.rom.fs_name = format!("{CT}.smc");
+    twin.name = twin.rom.fs_name.clone();
     remote.push(twin);
     sync_with(&e, &remote);
     assert!(cover.exists());
@@ -1013,6 +1062,7 @@ fn a_cover_shared_by_two_games_survives_one_leaving() {
     // Renaming the survivor to another stem moves its cover.
     let mut renamed = remote[2..].to_vec();
     renamed[1].rom.fs_name = "Other.smc".into();
+    renamed[1].name = renamed[1].rom.fs_name.clone();
     sync_with(&e, &renamed);
     assert!(!cover.exists());
     assert!(cover_of(&e, "snes", "Other").exists());
@@ -1037,7 +1087,128 @@ fn moving_or_renaming_removes_only_the_exact_cover_extension() {
     fs::write(&mine, b"mine").unwrap();
     let mut renamed = remote_as(&e, "sfc");
     renamed[0].rom.fs_name = "Renamed.sfc".into();
+    renamed[0].name = renamed[0].rom.fs_name.clone();
     sync_with(&e, &renamed);
     assert!(!cover_of(&e, "sfc", CT).exists());
     assert_eq!(fs::read(&mine).unwrap(), b"mine");
+}
+
+fn row_of(e: &Env, id: u64) -> GameRow {
+    State::open(&e.home.path().join("state.db"))
+        .unwrap()
+        .by_rom_id(id)
+        .unwrap()
+        .unwrap()
+}
+
+fn multi(id: u64, fs_name: &str) -> Rom {
+    Rom {
+        has_multiple_files: true,
+        ..rom(id, fs_name)
+    }
+}
+
+#[test]
+fn multi_file_game_becomes_m3u_placeholder() {
+    let mut e = env();
+    e.server
+        .mock("GET", "/api/roms/500")
+        .with_body(detail_body(
+            &[
+                "Game (Disc 1).cue",
+                "Game (Disc 1).bin",
+                "Game (Disc 2).cue",
+                "Game (Disc 2).bin",
+            ],
+            None,
+        ))
+        .create();
+    let remote = resolve_as(&e, vec![multi(500, "Game")], "psx");
+    let s = sync_with(&e, &remote);
+    assert_eq!(s.created, 1, "{s:?}");
+    let h = e.home.path();
+    let ph = blowcart::placeholder::read(&h.join("Emulation/roms/psx/Game.m3u"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(ph.rom_id, 500);
+    let r = row_of(&e, 500);
+    assert_eq!(
+        (r.layout, r.rel_path.as_str()),
+        (Layout::M3uDir, "Game.m3u")
+    );
+    let gl = fs::read_to_string(h.join("ES-DE/gamelists/psx/gamelist.xml")).unwrap();
+    assert!(gl.contains("<path>./Game.m3u</path>"), "{gl}");
+}
+
+#[test]
+fn detail_called_only_when_new_or_changed() {
+    let mut e = env();
+    let m = e
+        .server
+        .mock("GET", "/api/roms/500")
+        .with_body(detail_body(
+            &["Game (Disc 1).cue", "Game (Disc 2).cue"],
+            None,
+        ))
+        .expect(2)
+        .create();
+    let g = multi(500, "Game");
+    sync_with(&e, &resolve_as(&e, vec![g.clone()], "psx"));
+    let again = resolve_as(&e, vec![g.clone()], "psx");
+    assert_eq!(
+        (again[0].layout, again[0].name.as_str()),
+        (Layout::M3uDir, "Game.m3u")
+    );
+    assert_eq!(again[0].skip, None);
+    sync_with(&e, &again);
+    let changed = Rom {
+        sha1_hash: Some("new".into()),
+        ..g
+    };
+    sync_with(&e, &resolve_as(&e, vec![changed], "psx"));
+    m.assert();
+    assert_eq!(row_of(&e, 500).sha1.as_deref(), Some("new"));
+}
+
+#[test]
+fn zip_on_ps2_becomes_unpack() {
+    let mut e = env();
+    e.server
+        .mock("GET", "/api/roms/600")
+        .with_body(detail_body(&["Game.zip"], Some(&["Game.iso"])))
+        .create();
+    let remote = resolve_as(&e, vec![rom(600, "Game.zip")], "ps2");
+    assert_eq!(
+        (remote[0].layout, remote[0].name.as_str()),
+        (Layout::Unpack, "Game.iso")
+    );
+    sync_with(&e, &remote);
+    let h = e.home.path();
+    assert!(blowcart::placeholder::is_placeholder(
+        &h.join("Emulation/roms/ps2/Game.iso")
+    ));
+    let r = row_of(&e, 600);
+    assert_eq!(
+        (r.layout, r.rel_path.as_str()),
+        (Layout::Unpack, "Game.iso")
+    );
+}
+
+#[test]
+fn zip_on_gba_stays_file() {
+    let mut e = env();
+    let m = e
+        .server
+        .mock("GET", "/api/roms/700")
+        .with_body(detail_body(&["Game.zip"], Some(&["Game.gba"])))
+        .expect(0)
+        .create();
+    let remote = resolve_as(&e, vec![rom(700, "Game.zip")], "gba");
+    sync_with(&e, &remote);
+    m.assert();
+    let r = row_of(&e, 700);
+    assert_eq!((r.layout, r.rel_path.as_str()), (Layout::File, "Game.zip"));
+    assert!(blowcart::placeholder::is_placeholder(
+        &e.home.path().join("Emulation/roms/gba/Game.zip")
+    ));
 }

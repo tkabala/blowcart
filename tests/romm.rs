@@ -406,6 +406,16 @@ fn rom_files_archive_members() {
 }
 
 #[test]
+fn rom_files_without_files_fails() {
+    let mut server = mockito::Server::new();
+    server
+        .mock("GET", "/api/roms/77")
+        .with_body(r#"{"id": 77}"#)
+        .create();
+    assert!(client(&server, None).rom_files(77).is_err());
+}
+
+#[test]
 fn download_file_uses_file_id() {
     let mut server = mockito::Server::new();
     let m = server

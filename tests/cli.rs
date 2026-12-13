@@ -61,6 +61,10 @@ fn env_with(config: Option<&str>, platform3: &str) -> Env {
             .create();
     }
     server
+        .mock("GET", "/api/roms/103")
+        .with_body(r#"{"files": [{"id": 9001, "file_name": "Multi (Disc 1).cue", "file_size_bytes": 1, "sha1_hash": null}, {"id": 9002, "file_name": "Multi (Disc 2).cue", "file_size_bytes": 1, "sha1_hash": null}]}"#)
+        .create();
+    server
         .mock("GET", Matcher::Regex("^/assets/".into()))
         .with_body("PNG")
         .create();
@@ -168,6 +172,20 @@ fn dry_run_writes_nothing() {
     let o = cmd(&e).args(["sync", "--dry-run"]).output().unwrap();
     assert!(o.status.success(), "{}", stderr(&o));
     assert!(stdout(&o).contains("created: 3"), "{}", stdout(&o));
+    // No ES-DE: the multi-file game's system has no extension list.
+    assert!(
+        stdout(&o).contains("skipped (system's extension list unreadable): 1"),
+        "{}",
+        stdout(&o)
+    );
+    assert_eq!(
+        stderr(&o)
+            .matches("can't read ES-DE's systems file")
+            .count(),
+        1,
+        "{}",
+        stderr(&o)
+    );
     assert_eq!(before, tree(e.home.path()));
 }
 
@@ -274,7 +292,12 @@ fn fake_esde(e: &Env) -> String {
 
 /// `env` with a config that points at the fake ES-DE, plus `extra` config.
 fn env_esde(extra: &str) -> Env {
-    let e = env(None);
+    env_esde_with(extra, EMPTY_PAGE)
+}
+
+/// `env_esde`, with `platform3` as the page RomM serves for platform 3.
+fn env_esde_with(extra: &str, platform3: &str) -> Env {
+    let e = env_with(None, platform3);
     let esde = fake_esde(&e);
     let dir = e.home.path().join("cfg/blowcart");
     fs::create_dir_all(&dir).unwrap();
@@ -285,6 +308,32 @@ fn env_esde(extra: &str) -> Env {
     .unwrap();
     fs::write(dir.join("token"), "t0k\n").unwrap();
     e
+}
+
+#[test]
+fn skip_lines_printed() {
+    // Platform 3 maps onto gba (no .m3u) and serves one multi-file game.
+    let page = include_str!("fixtures/romm/roms_page2.json")
+        .replace("\"id\": 103", "\"id\": 303")
+        .replace("\"platform_id\": 2", "\"platform_id\": 3")
+        .replace("\"total\": 3", "\"total\": 1")
+        .replace("\"offset\": 2", "\"offset\": 0");
+    let mut e = env_esde_with(
+        "[sync]\nplatforms = [\"vectrex-xyz\"]\n[platform_map]\nvectrex-xyz = \"gba\"\n",
+        &page,
+    );
+    e.server
+        .mock("GET", "/api/roms/303")
+        .with_body(r#"{"files": [{"id": 9001, "file_name": "M (Disc 1).gba", "file_size_bytes": 1, "sha1_hash": null}]}"#)
+        .create();
+    let o = cmd(&e).arg("sync").output().unwrap();
+    assert!(o.status.success(), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(
+        out.contains("skipped (multi-file, system has no .m3u): 1"),
+        "{out}"
+    );
+    assert!(out.contains("created: 0"), "{out}");
 }
 
 fn custom_file(e: &Env) -> std::path::PathBuf {

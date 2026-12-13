@@ -12,7 +12,7 @@ use crate::config::{self, BaseUrl, Config, EsdeOverrides, RommConfig, SyncConfig
 use crate::esde::{mapping, paths, running, systems};
 use crate::romm::{Platform, Romm};
 use crate::state::{State, Status};
-use crate::sync::{self, Action, RealFs, RemoteGame, SkipReason, Summary};
+use crate::sync::{self, Action, RealFs, SkipReason, Summary};
 
 /// Exit code when ES-DE is running and the sync was put off (EX_TEMPFAIL).
 pub const EXIT_DEFERRED: i32 = 75;
@@ -194,43 +194,59 @@ fn sync_cmd(dry_run: bool, allow_mass_removal: bool) -> Result<i32> {
     let paths = paths::discover(&home(), &cfg.esde)?;
     let (mapped, unmapped) = map_platforms(&cfg, romm.platforms()?);
 
-    let mut remote = Vec::new();
+    let mut roms = Vec::new();
     for (platform, system) in &mapped {
         for rom in romm.roms(platform.id)? {
-            remote.push(RemoteGame {
-                rom,
-                system: system.clone(),
-            });
+            roms.push((rom, system.clone()));
         }
     }
+    let mut systems: Vec<String> = mapped.iter().map(|(_, s)| s.clone()).collect();
+    systems.sort();
+    systems.dedup();
+    let (exts, builtin_error) = systems::extensions(&paths, &home(), &cfg.esde, &systems);
 
-    let summary = if dry_run {
-        let rows = if state_path().exists() {
-            State::open(&state_path())?.all()?
-        } else {
-            Vec::new()
-        };
-        let actions = sync::plan(&remote, &rows, &RealFs { paths: &paths });
-        println!("dry run, nothing written");
-        if let Some(why) = sync::removal_guard(&actions, &rows).filter(|_| !allow_mass_removal) {
-            println!("a real sync would stop here: {why}");
-        }
-        count(&actions)
+    let mut state = if dry_run {
+        None
     } else {
-        let mut state = State::open(&state_path())?;
-        let rows = state.all()?;
-        let actions = sync::plan(&remote, &rows, &RealFs { paths: &paths });
-        if let Some(why) = sync::removal_guard(&actions, &rows).filter(|_| !allow_mass_removal) {
-            eprintln!(
-                "error: {why}, which looks like RomM returned an incomplete library; \
-                 nothing was changed. If those games really are gone (or you narrowed \
-                 sync.platforms), run '{APP} sync --allow-mass-removal'."
-            );
-            install_wrapper(&cfg, &paths, false);
-            return Ok(1);
-        }
-        sync::apply(&actions, &paths, &mut state, &romm)?
+        Some(State::open(&state_path())?)
     };
+    let rows = match &state {
+        Some(state) => state.all()?,
+        None if state_path().exists() => State::open(&state_path())?.all()?,
+        None => Vec::new(),
+    };
+    let remote = sync::resolve(roms, &rows, &exts, &mut |id| romm.rom_files(id))?;
+    let actions = sync::plan(&remote, &rows, &RealFs { paths: &paths });
+    let guard = sync::removal_guard(&actions, &rows).filter(|_| !allow_mass_removal);
+
+    let mut summary = match &mut state {
+        None => {
+            println!("dry run, nothing written");
+            if let Some(why) = guard {
+                println!("a real sync would stop here: {why}");
+            }
+            count(&actions)
+        }
+        Some(state) => {
+            if let Some(why) = guard {
+                eprintln!(
+                    "error: {why}, which looks like RomM returned an incomplete library; \
+                     nothing was changed. If those games really are gone (or you narrowed \
+                     sync.platforms), run '{APP} sync --allow-mass-removal'."
+                );
+                install_wrapper(&cfg, &paths, false);
+                return Ok(1);
+            }
+            sync::apply(&actions, &paths, state, &romm)?
+        }
+    };
+    if summary.skipped.contains_key(&SkipReason::UnknownSystem)
+        && let Some(e) = builtin_error
+    {
+        summary
+            .warnings
+            .push(format!("can't read ES-DE's systems file: {e}"));
+    }
 
     print_summary(&summary);
     let (wrapper_ok, _) = install_wrapper(&cfg, &paths, dry_run);

@@ -10,7 +10,7 @@ use crate::esde::gamelist::{self, GameMeta};
 use crate::esde::paths::EsdePaths;
 use crate::placeholder::{self, Placeholder};
 use crate::romm::{Rom, Romm};
-use crate::state::{GameRow, Layout, State, Status};
+use crate::state::{GameRow, State, Status};
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Summary {
@@ -159,7 +159,7 @@ pub fn apply(
                 {
                     summary.warnings.push(format!(
                         "{system}/{}: not moved here yet, its old system failed",
-                        game.rom.fs_name
+                        game.name
                     ));
                 }
                 _ => rest.push(*action),
@@ -234,7 +234,7 @@ fn apply_system(
         match action {
             Action::RemoveManaged { .. } | Action::Vacate { .. } | Action::Skip { .. } => {}
             Action::CreatePlaceholder { game } => {
-                let rel = &game.rom.fs_name;
+                let rel = &game.name;
                 if write_placeholder(&dir.join(rel), &game.rom)? {
                     rows.push(new_row(game, Status::Remote));
                     upserts.push((rel.clone(), meta(&game.rom)));
@@ -271,7 +271,7 @@ fn apply_system(
                     updated.status = Status::Local;
                 }
                 if row.status == Status::Remote || link_gone {
-                    let target = &game.rom.fs_name;
+                    let target = &game.name;
                     updated.status = Status::Remote;
                     let written = write_placeholder(&dir.join(target), &game.rom)?;
                     // Renamed in RomM: the old placeholder, entry and cover
@@ -292,6 +292,7 @@ fn apply_system(
                         updated.status = Status::LinkedLocal;
                     }
                     updated.rel_path = target.clone();
+                    updated.layout = game.layout;
                 }
                 if matches!(updated.status, Status::Remote | Status::Local) {
                     upserts.push((updated.rel_path.clone(), meta(&game.rom)));
@@ -375,13 +376,13 @@ fn new_row(game: &RemoteGame, status: Status) -> GameRow {
     GameRow {
         rom_id: game.rom.id,
         system: game.system.clone(),
-        rel_path: game.rom.fs_name.clone(),
+        rel_path: game.name.clone(),
         sha1: game.rom.sha1_hash.clone(),
         size: game.rom.fs_size_bytes,
         status,
         pinned: false,
         last_played: None,
-        layout: Layout::File,
+        layout: game.layout,
         local_since: None,
     }
 }

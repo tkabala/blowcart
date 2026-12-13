@@ -1,14 +1,79 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path};
 
-use crate::romm::Rom;
-use crate::state::{GameRow, Status};
+use anyhow::Result;
+
+use crate::esde::systems::Exts;
+use crate::layout::{self, Chosen};
+use crate::romm::{Rom, RomFile};
+use crate::state::{GameRow, Layout, Status};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RemoteGame {
     pub rom: Rom,
     /// ES-DE system name.
     pub system: String,
+    pub layout: Layout,
+    /// The game's entry in the system folder (`fs_name` when skipped).
+    pub name: String,
+    /// Why the game can't be put in ES-DE.
+    pub skip: Option<SkipReason>,
+}
+
+impl RemoteGame {
+    /// A single file named `fs_name`.
+    pub fn plain(rom: Rom, system: String) -> RemoteGame {
+        let name = rom.fs_name.clone();
+        RemoteGame {
+            rom,
+            system,
+            layout: Layout::File,
+            name,
+            skip: None,
+        }
+    }
+}
+
+/// Gives each game its layout and ES-DE name. The game's file list is asked
+/// for (`files`) only when the choice needs it and the game is new or changed:
+/// a row with RomM's hash and size and a layout other than `file` is reused.
+/// A system missing from `exts` makes the choice without an extension list.
+/// A failed `files` call fails the whole resolve.
+pub fn resolve(
+    roms: Vec<(Rom, String)>,
+    rows: &[GameRow],
+    exts: &HashMap<String, Exts>,
+    files: &mut dyn FnMut(u64) -> Result<Vec<RomFile>>,
+) -> Result<Vec<RemoteGame>> {
+    let by_id: HashMap<u64, &GameRow> = rows.iter().map(|r| (r.rom_id, r)).collect();
+    let mut out = Vec::with_capacity(roms.len());
+    for (rom, system) in roms {
+        let ex = exts.get(&system);
+        let reuse = by_id.get(&rom.id).filter(|r| {
+            r.sha1 == rom.sha1_hash && r.size == rom.fs_size_bytes && r.layout != Layout::File
+        });
+        let chosen = if !layout::needs_files(&rom, ex) {
+            layout::choose(&rom, None, ex)
+        } else if let Some(row) = reuse {
+            Ok(Chosen {
+                layout: row.layout,
+                name: row.rel_path.clone(),
+            })
+        } else {
+            let list = files(rom.id)?;
+            layout::choose(&rom, Some(&list), ex)
+        };
+        let mut game = RemoteGame::plain(rom, system);
+        match chosen {
+            Ok(c) => {
+                game.layout = c.layout;
+                game.name = c.name;
+            }
+            Err(reason) => game.skip = Some(reason),
+        }
+        out.push(game);
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -45,7 +110,7 @@ pub enum Action {
     },
     Skip {
         rom_id: u64,
-        /// `system/fs_name`, for the warning.
+        /// `system/name`, for the warning.
         path: String,
         reason: SkipReason,
     },
@@ -61,7 +126,8 @@ impl Action {
             Action::UpdateMeta { game, row } => {
                 row.sha1 != game.rom.sha1_hash
                     || row.size != game.rom.fs_size_bytes
-                    || (row.status == Status::Remote && row.rel_path != game.rom.fs_name)
+                    || (row.status == Status::Remote
+                        && (row.rel_path != game.name || row.layout != game.layout))
             }
             _ => false,
         }
@@ -113,9 +179,8 @@ pub fn safe_name(name: &str) -> bool {
 /// Decides what to do for each remote game, then for each state row no
 /// remote game claimed.
 ///
-/// 1. Multi-file (or a folder holding one file) → skip until M3. A file name
-///    that isn't a plain name → skip. A skipped game we already know keeps
-///    its row untouched.
+/// 1. A game `resolve` skipped (`game.skip`) → skip. A skipped game we
+///    already know keeps its row untouched. Paths below are `game.name`.
 /// 2. Every state row owns its current path. Games we already know are planned
 ///    first, so a path already ours never goes to a newcomer, whatever order
 ///    RomM lists games in.
@@ -148,20 +213,13 @@ pub fn plan(remote: &[RemoteGame], state: &[GameRow], fs: &dyn Fs) -> Vec<Action
 
     let skip = |game: &RemoteGame, reason| Action::Skip {
         rom_id: game.rom.id,
-        path: format!("{}/{}", game.system, game.rom.fs_name),
+        path: format!("{}/{}", game.system, game.name),
         reason,
     };
 
     for game in remote {
         let rom = &game.rom;
-        let reason = if rom.has_multiple_files || rom.has_nested_single_file {
-            Some(SkipReason::NoM3u)
-        } else if !safe_name(&rom.fs_name) {
-            Some(SkipReason::BadName)
-        } else {
-            None
-        };
-        if let Some(reason) = reason {
+        if let Some(reason) = game.skip {
             // RomM still has it: a known game keeps its row as it is.
             if by_id.contains_key(&rom.id) {
                 kept.insert(rom.id);
@@ -181,14 +239,14 @@ pub fn plan(remote: &[RemoteGame], state: &[GameRow], fs: &dyn Fs) -> Vec<Action
             Status::Local | Status::Downloading | Status::Orphaned
         ) {
             let game = RemoteGame {
-                rom: rom.clone(),
                 system: row.system.clone(),
+                ..game.clone()
             };
             actions.push(Action::UpdateMeta { game, row });
             continue;
         }
 
-        let target = (game.system.clone(), rom.fs_name.clone());
+        let target = (game.system.clone(), game.name.clone());
         if owner.get(&target).is_some_and(|id| *id != rom.id) {
             actions.push(skip(game, SkipReason::NameCollision));
             continue;
@@ -213,7 +271,7 @@ pub fn plan(remote: &[RemoteGame], state: &[GameRow], fs: &dyn Fs) -> Vec<Action
 
     for game in new_games {
         let rom = &game.rom;
-        let target = (game.system.clone(), rom.fs_name.clone());
+        let target = (game.system.clone(), game.name.clone());
         match owner.get(&target).copied() {
             None => {
                 owner.insert(target.clone(), rom.id);
@@ -315,5 +373,57 @@ mod tests {
         // Longer than a file name may be (255 bytes on Linux filesystems).
         assert!(safe_name(&"a".repeat(255)));
         assert!(!safe_name(&"é".repeat(128)));
+    }
+
+    fn rom(id: u64, fs_name: &str) -> Rom {
+        Rom {
+            id,
+            platform_id: 1,
+            fs_name: fs_name.into(),
+            name: None,
+            summary: None,
+            sha1_hash: None,
+            fs_size_bytes: 1,
+            has_multiple_files: false,
+            has_nested_single_file: false,
+            path_cover_large: None,
+            metadatum: None,
+        }
+    }
+
+    struct NoFiles;
+
+    impl Fs for NoFiles {
+        fn kind(&self, _: &str, _: &str) -> FileKind {
+            FileKind::Missing
+        }
+    }
+
+    #[test]
+    fn collision_on_layout_name() {
+        let file = RemoteGame::plain(rom(1, "Game.m3u"), "psx".into());
+        let multi = RemoteGame {
+            layout: Layout::M3uDir,
+            name: "Game.m3u".into(),
+            ..RemoteGame::plain(
+                Rom {
+                    has_multiple_files: true,
+                    ..rom(2, "Game")
+                },
+                "psx".into(),
+            )
+        };
+        let a = plan(&[file.clone(), multi], &[], &NoFiles);
+        assert_eq!(
+            a,
+            [
+                Action::CreatePlaceholder { game: file },
+                Action::Skip {
+                    rom_id: 2,
+                    path: "psx/Game.m3u".into(),
+                    reason: SkipReason::NameCollision
+                },
+            ]
+        );
     }
 }

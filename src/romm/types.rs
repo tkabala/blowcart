@@ -77,6 +77,5 @@ pub(crate) struct TokenExchange {
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct RomDetail {
-    #[serde(default)]
     pub files: Vec<RomFile>,
 }
