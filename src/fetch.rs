@@ -38,6 +38,8 @@ pub struct FetchEnv<'a> {
     pub rename: &'a dyn Fn(&Path, &Path) -> io::Result<()>,
     /// Runs after the cross-device copy, before the final rename.
     pub after_copy: &'a dyn Fn(),
+    /// The filesystem a folder is on. The default is `fsutil::device_of`.
+    pub device: &'a dyn Fn(&Path) -> Option<u64>,
 }
 
 fn real_free_space(p: &Path) -> u64 {
@@ -51,6 +53,7 @@ impl Default for FetchEnv<'static> {
             before_rename: &|| {},
             rename: &|a, b| fs::rename(a, b),
             after_copy: &|| {},
+            device: &fsutil::device_of,
         }
     }
 }
@@ -121,9 +124,30 @@ pub fn fetch_with(
     let mut started = false;
     let mut begin = |bytes: u64, progress: &mut dyn Progress| -> Result<()> {
         let needed = bytes + HEADROOM;
+        // The download is staged in tmp/: on another filesystem than the
+        // game's folder, it must fit there too (nothing is evicted for it).
+        let target_fs = (env.device)(&system_dir);
+        if (env.device)(&tmp) != target_fs {
+            let free = (env.free_space)(&tmp);
+            if free < needed {
+                bail!(
+                    "not enough free space in {} for the download: need {}, {} free",
+                    tmp.display(),
+                    gib(needed),
+                    gib(free)
+                );
+            }
+        }
         let free = (env.free_space)(&system_dir);
         if free < needed.saturating_add(min_free) {
-            make_room(paths, state, ph.rom_id, needed, free, min_free, progress)?;
+            let room = Room {
+                launched: ph.rom_id,
+                needed,
+                free,
+                min_free,
+                target_fs,
+            };
+            make_room(paths, state, &room, env, progress)?;
         }
         state.set_status(ph.rom_id, Status::Downloading)?;
         started = true;
@@ -217,25 +241,47 @@ struct Job<'a> {
     env: &'a FetchEnv<'a>,
 }
 
+/// What a launch needs freed.
+struct Room {
+    launched: u64,
+    /// Bytes the download needs.
+    needed: u64,
+    /// Free on the game's system folder.
+    free: u64,
+    min_free: u64,
+    /// The filesystem of the game's system folder.
+    target_fs: Option<u64>,
+}
+
 /// Evicts the games `cache::plan_eviction` picks so `needed` bytes fit
-/// (spec §6). Fails, evicting nothing, when they can't.
+/// (spec §6), only among games on the same filesystem. Fails, evicting
+/// nothing, when they can't.
 fn make_room(
     paths: &EsdePaths,
     state: &mut State,
-    launched: u64,
-    needed: u64,
-    free: u64,
-    min_free: u64,
+    room: &Room,
+    env: &FetchEnv,
     progress: &mut dyn Progress,
 ) -> Result<()> {
     let rows: Vec<_> = state
         .all()?
         .into_iter()
-        .filter(|r| !fsutil::lock_held(paths, r.rom_id))
-        // A folder holding the user's files (or without a manifest) stays.
-        .filter(|r| r.status != Status::Local || cache::eviction_blocker(paths, state, r).is_none())
+        .filter(|r| r.status == Status::Local && !fsutil::lock_held(paths, r.rom_id))
         .collect();
-    let ids = cache::plan_eviction(&rows, needed, free, min_free, Some(launched), false)?;
+    let fs_of = |system: &str| (env.device)(&paths.system_dir(system));
+    let rows: Vec<_> = cache::on_filesystem(rows, &fs_of, room.target_fs)
+        .into_iter()
+        // A folder holding the user's files (or without a manifest) stays.
+        .filter(|r| cache::eviction_blocker(paths, state, r).is_none())
+        .collect();
+    let ids = cache::plan_eviction(
+        &rows,
+        room.needed,
+        room.free,
+        room.min_free,
+        Some(room.launched),
+        false,
+    )?;
     if ids.is_empty() {
         return Ok(());
     }

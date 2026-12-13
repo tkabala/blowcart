@@ -1440,3 +1440,102 @@ fn launch_evicts_clean_folder() {
     assert!(placeholder::is_placeholder(&folder));
     assert_eq!(fs::read(&newer).unwrap(), b"0123456789");
 }
+
+// ---- eviction stays on the game's filesystem ----
+
+/// A downloaded psx game `P<id>.bin` (10 bytes), last played at `played`.
+fn add_local_psx(e: &mut Env, id: u64, played: Option<i64>) -> PathBuf {
+    let name = format!("P{id}.bin");
+    fs::create_dir_all(e.paths.system_dir("psx")).unwrap();
+    let path = e.paths.system_dir("psx").join(&name);
+    fs::write(&path, b"0123456789").unwrap();
+    e.state
+        .upsert(&GameRow {
+            rom_id: id,
+            system: "psx".into(),
+            rel_path: name,
+            sha1: None,
+            size: 10,
+            status: Status::Local,
+            pinned: false,
+            last_played: played,
+            layout: Layout::File,
+            local_since: Some(1),
+        })
+        .unwrap();
+    path
+}
+
+/// psx on device 2 ("the SD card"), tmp on `tmp_dev`, the rest on 1.
+fn devices(tmp_dev: u64) -> impl Fn(&Path) -> Option<u64> {
+    move |p: &Path| {
+        if p.ends_with("psx") {
+            Some(2)
+        } else if p.ends_with("tmp") {
+            Some(tmp_dev)
+        } else {
+            Some(1)
+        }
+    }
+}
+
+#[test]
+fn launch_evicts_only_on_the_games_filesystem() {
+    let mut server = mockito::Server::new();
+    mock_ok(&mut server, BODY);
+    let mut e = good();
+    let other_fs = add_local_psx(&mut e, 8, Some(1));
+    let same_fs = add_local(&mut e, 9, Some(5));
+    let free = HEADROOM + BODY.len() as u64 - 5;
+    let free = move |_: &Path| free;
+    let device = devices(1);
+    let env = FetchEnv {
+        free_space: &free,
+        device: &device,
+        ..FetchEnv::default()
+    };
+    let mut p = Fake::new();
+    fetch_with(
+        &e.paths,
+        &mut e.state,
+        &client(&server),
+        &e.rom,
+        0,
+        &mut p,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(fs::read(&other_fs).unwrap(), b"0123456789");
+    assert!(placeholder::is_placeholder(&same_fs));
+    assert_eq!(fs::read(&e.rom).unwrap(), BODY);
+}
+
+#[test]
+fn launch_fails_when_tmp_on_another_filesystem_is_full() {
+    let server = mockito::Server::new();
+    let mut e = good();
+    let local = add_local(&mut e, 9, Some(5));
+    let tmp = e.tmp.clone();
+    let free = move |p: &Path| if p == tmp { 5 } else { u64::MAX / 2 };
+    let device = devices(3);
+    let env = FetchEnv {
+        free_space: &free,
+        device: &device,
+        ..FetchEnv::default()
+    };
+    let mut p = Fake::new();
+    let err = fetch_with(
+        &e.paths,
+        &mut e.state,
+        &client(&server),
+        &e.rom,
+        0,
+        &mut p,
+        &env,
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("tmp"), "{err:#}");
+    assert!(placeholder::is_placeholder(&e.rom));
+    assert_eq!(status(&e), Status::Remote);
+    assert_eq!(fs::read(&local).unwrap(), b"0123456789");
+}

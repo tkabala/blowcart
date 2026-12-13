@@ -31,6 +31,13 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// The filesystem `path` is on (its `st_dev`, following symlinks), or
+/// `None` when it can't be read.
+pub fn device_of(path: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(path).ok().map(|m| m.dev())
+}
+
 /// The SHA-1 of a file's contents, as lowercase hex.
 pub fn sha1_file(path: &Path) -> io::Result<String> {
     let mut f = File::open(path)?;

@@ -34,7 +34,7 @@ An interrupted download resumes where it stopped, and `doctor`, `sync` and `laun
 
 ## Cache
 
-Downloaded games stay on disk until the free space on their system's folder would drop below `cache.min_free`. Then launching a game evicts the least recently played games first, turning them back into placeholders, until the new game fits. Sync never evicts.
+Downloaded games stay on disk until the free space on their system's folder would drop below `cache.min_free`. Then launching a game evicts the least recently played games on the same drive first (a system folder on an SD card only evicts games on the SD card), turning them back into placeholders, until the new game fits. Sync never evicts.
 
 ```toml
 # ~/.config/blowcart/config.toml
@@ -42,14 +42,14 @@ Downloaded games stay on disk until the free space on their system's folder woul
 min_free = "20 GiB"   # the default; units GiB, MiB, GB, MB
 ```
 
-`min_free` only sets how far eviction frees space. A launch fails only when the game doesn't fit even after evicting everything it may.
+`min_free` only sets how far eviction frees space. A launch fails only when the game doesn't fit even after evicting everything it may, or when blowcart's download folder (`<roms>/.blowcart/tmp`) is on another drive than the system folder and the download doesn't fit there.
 
 ```sh
 blowcart cache              # free space, then each downloaded game: size, last played, flags
 blowcart cache pin <game>   # never evict this game
 blowcart cache unpin <game>
 blowcart cache evict <game> # turn one game back into a placeholder now
-blowcart cache trim         # evict least recently played games until min_free is free
+blowcart cache trim         # on each drive, evict least recently played games until min_free is free
 ```
 
 `<game>` is a RomM id or the game's path. Eviction only touches games blowcart downloaded: files and folders you put in your ROM folders yourself, including your own `Name.m3u/` folders that sync linked, are never evicted or swept. A downloaded folder game that holds a file blowcart didn't put there (a `.sbi`, a patch, a save) is never evicted either: launches pass it over, `cache trim` skips it and says so, and `cache evict` refuses, naming the file. Games that RomM no longer lists ("orphaned") are evicted only while ES-DE is not running.

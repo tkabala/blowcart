@@ -226,6 +226,63 @@ fn unlisted(dir: &Path, prefix: &str, listed: &[&str], out: &mut Vec<String>) {
     }
 }
 
+/// The rows whose system folder is on the filesystem `target` (`fs_of`
+/// gives a system's): evicting a game elsewhere frees nothing where the
+/// download goes, e.g. with one system folder on an SD card.
+pub fn on_filesystem(
+    rows: Vec<GameRow>,
+    fs_of: &dyn Fn(&str) -> Option<u64>,
+    target: Option<u64>,
+) -> Vec<GameRow> {
+    rows.into_iter()
+        .filter(|r| fs_of(&r.system) == target)
+        .collect()
+}
+
+/// One filesystem's part of `cache trim`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrimGroup {
+    /// A system whose folder is on this filesystem (the first in order).
+    pub system: String,
+    pub free: u64,
+    /// The games to evict here, as `trim_plan` picks them.
+    pub ids: Vec<u64>,
+    pub shortfall: Option<Shortfall>,
+}
+
+/// `trim_plan` for each filesystem the games' system folders are on
+/// (`fs_of` gives a system's; `free_of` the free space on a system's
+/// folder): each filesystem is trimmed toward `min_free` on its own.
+pub fn trim_plan_by_fs(
+    rows: &[GameRow],
+    min_free: u64,
+    fs_of: &dyn Fn(&str) -> Option<u64>,
+    free_of: &dyn Fn(&str) -> u64,
+) -> Vec<TrimGroup> {
+    let mut groups: Vec<(Option<u64>, Vec<GameRow>)> = Vec::new();
+    for r in rows {
+        let key = fs_of(&r.system);
+        match groups.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, g)) => g.push(r.clone()),
+            None => groups.push((key, vec![r.clone()])),
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(_, g)| {
+            let system = g[0].system.clone();
+            let free = free_of(&system);
+            let (ids, shortfall) = trim_plan(&g, free, min_free);
+            TrimGroup {
+                system,
+                free,
+                ids,
+                shortfall,
+            }
+        })
+        .collect()
+}
+
 /// Turns a downloaded game back into its placeholder (spec §6). The gamelist
 /// entry is left alone, so favorites and play counts survive.
 pub fn evict_local(paths: &EsdePaths, state: &mut State, row: &GameRow) -> Result<()> {
@@ -478,6 +535,61 @@ mod tests {
         // A single-file game is never blocked.
         g.rel_path = "Other.bin".into();
         assert_eq!(eviction_blocker(&paths, &state, &g), None);
+    }
+
+    fn on(id: u64, system: &str, played: i64) -> GameRow {
+        let mut r = local(id, 10, Some(played), None);
+        r.system = system.into();
+        r
+    }
+
+    /// psx on an SD card (device 2), the rest on the internal drive (1).
+    fn sd_card(system: &str) -> Option<u64> {
+        Some(if system == "psx" { 2 } else { 1 })
+    }
+
+    #[test]
+    fn eviction_candidates_on_other_filesystems_are_dropped() {
+        let rows = vec![on(1, "psx", 1), on(2, "snes", 2), on(3, "psx", 3)];
+        let psx = on_filesystem(rows.clone(), &sd_card, Some(2));
+        let ids: Vec<u64> = psx.iter().map(|r| r.rom_id).collect();
+        assert_eq!(ids, [1, 3]);
+        // A psx launch needing 15 bytes evicts the two psx games, not snes's
+        // older-played one.
+        assert_eq!(plan_eviction(&psx, 15, 0, 0, None, false).unwrap(), [1, 3]);
+        let snes = on_filesystem(rows, &sd_card, Some(1));
+        assert_eq!(snes.len(), 1);
+        assert!(plan_eviction(&snes, 15, 0, 0, None, false).is_err());
+    }
+
+    #[test]
+    fn trim_each_filesystem_toward_its_own_floor() {
+        let rows = [
+            on(1, "psx", 1),
+            on(2, "snes", 2),
+            on(3, "psx", 3),
+            on(4, "gba", 4),
+        ];
+        // The SD card has 5 free, the internal drive 100; floor 15.
+        let free_of = |s: &str| if s == "psx" { 5 } else { 100 };
+        let groups = trim_plan_by_fs(&rows, 15, &sd_card, &free_of);
+        assert_eq!(
+            groups,
+            [
+                TrimGroup {
+                    system: "psx".into(),
+                    free: 5,
+                    ids: vec![1],
+                    shortfall: None,
+                },
+                TrimGroup {
+                    system: "snes".into(),
+                    free: 100,
+                    ids: vec![],
+                    shortfall: None,
+                },
+            ]
+        );
     }
 
     #[test]

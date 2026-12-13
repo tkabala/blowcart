@@ -539,63 +539,74 @@ fn set_pinned(
     Ok(0)
 }
 
-/// `cache trim`: evicts toward `min_free`. Orphaned games wait while ES-DE
-/// runs; a floor out of reach is a warning, not a failure.
+/// `cache trim`: evicts toward `min_free`, on each filesystem the system
+/// folders are on. Orphaned games wait while ES-DE runs; a floor out of
+/// reach is a warning, not a failure.
 fn trim(paths: &paths::EsdePaths, state: &mut State, min_free: u64) -> Result<i32> {
-    let free = free_space(&paths.roms_dir);
     let mut rows: Vec<GameRow> = state
         .all()?
         .into_iter()
+        .filter(|r| matches!(r.status, Status::Local | Status::Orphaned) && !r.pinned)
         .filter(|r| !crate::fsutil::lock_held(paths, r.rom_id))
         .collect();
     // A folder holding the user's files (or without a manifest) stays.
-    rows.retain(|r| {
-        let candidate = matches!(r.status, Status::Local | Status::Orphaned) && !r.pinned;
-        match candidate
-            .then(|| cache::eviction_blocker(paths, state, r))
-            .flatten()
-        {
-            Some(why) => {
-                println!("{}: kept: {why}", shown(r));
-                false
-            }
-            None => true,
+    rows.retain(|r| match cache::eviction_blocker(paths, state, r) {
+        Some(why) => {
+            println!("{}: kept: {why}", shown(r));
+            false
         }
+        None => true,
     });
-    let (ids, _) = cache::trim_plan(&rows, free, min_free);
-    let mut esde_up = None;
-    let mut freed = 0u64;
-    let mut failed = false;
-    let victims = ids
-        .iter()
-        .filter_map(|id| rows.iter().find(|r| r.rom_id == *id));
-    for row in victims {
-        let result = match row.status {
-            Status::Orphaned if *esde_up.get_or_insert_with(esde_is_running) => {
-                println!("{}: deferred: ES-DE is running", shown(row));
-                continue;
-            }
-            Status::Orphaned => cache::evict_orphaned(paths, state, row),
-            _ => cache::evict_local(paths, state, row),
-        };
-        match result {
-            Ok(()) => {
-                freed = freed.saturating_add(row.size);
-                println!("{}: evicted", shown(row));
-            }
-            Err(e) => {
-                eprintln!("error: {}: {e:#}", shown(row));
-                failed = true;
-            }
+    let fs_of = |system: &str| crate::fsutil::device_of(&paths.system_dir(system));
+    let free_of = |system: &str| free_space(&paths.system_dir(system));
+    let groups = cache::trim_plan_by_fs(&rows, min_free, &fs_of, &free_of);
+    if groups.is_empty() {
+        let free = free_space(&paths.roms_dir);
+        if free < min_free {
+            eprintln!(
+                "warning: {} free, short of min_free {}, and nothing to evict",
+                gib(free),
+                gib(min_free)
+            );
         }
     }
-    let free = free.saturating_add(freed);
-    if free < min_free {
-        eprintln!(
-            "warning: {} free after trimming, short of min_free {}",
-            gib(free),
-            gib(min_free)
-        );
+    let mut esde_up = None;
+    let mut failed = false;
+    for group in groups {
+        let mut freed = 0u64;
+        let victims = group
+            .ids
+            .iter()
+            .filter_map(|id| rows.iter().find(|r| r.rom_id == *id));
+        for row in victims {
+            let result = match row.status {
+                Status::Orphaned if *esde_up.get_or_insert_with(esde_is_running) => {
+                    println!("{}: deferred: ES-DE is running", shown(row));
+                    continue;
+                }
+                Status::Orphaned => cache::evict_orphaned(paths, state, row),
+                _ => cache::evict_local(paths, state, row),
+            };
+            match result {
+                Ok(()) => {
+                    freed = freed.saturating_add(row.size);
+                    println!("{}: evicted", shown(row));
+                }
+                Err(e) => {
+                    eprintln!("error: {}: {e:#}", shown(row));
+                    failed = true;
+                }
+            }
+        }
+        let free = group.free.saturating_add(freed);
+        if free < min_free {
+            eprintln!(
+                "warning: {} free on {} after trimming, short of min_free {}",
+                gib(free),
+                paths.system_dir(&group.system).display(),
+                gib(min_free)
+            );
+        }
     }
     Ok(i32::from(failed))
 }
