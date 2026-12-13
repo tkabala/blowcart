@@ -654,7 +654,11 @@ fn dir_fetch_resumes_after_cancel() {
     let stage = e.paths.stage_dir(7);
     assert_eq!(
         sorted_names(&stage),
-        ["Game (Disc 1).cue", "Game (Disc 2).cue.part"]
+        [
+            ".blowcart-stage",
+            "Game (Disc 1).cue",
+            "Game (Disc 2).cue.part"
+        ]
     );
     let have = fs::metadata(stage.join("Game (Disc 2).cue.part"))
         .unwrap()
@@ -682,6 +686,10 @@ fn dir_fetch_resumes_after_cancel() {
     let r = fetch(&e.paths, &mut e.state, &client(&server), &e.rom, 0, &mut p).unwrap();
     assert!(matches!(r, Fetched::Ready(_)), "{r:?}");
     assert_eq!(fs::read(e.rom.join("Game (Disc 2).cue")).unwrap(), big);
+    // Progress starts past what was already there and never goes back.
+    let done: Vec<u64> = p.updates.iter().map(|u| u.0).collect();
+    assert!(done[0] >= files[0].body.len() as u64, "{done:?}");
+    assert!(done.windows(2).all(|w| w[0] <= w[1]), "{done:?}");
     assert_eq!(status(&e), Status::Local);
     one.assert();
     two.assert();
@@ -791,4 +799,76 @@ fn nested_fetch_uses_file_id() {
     assert_eq!(row.status, Status::Local);
     assert!(row.local_since.is_some());
     m.assert();
+}
+
+/// Game 7 as `psx_game`, fetched once and cancelled during file 2: the stage
+/// holds finished file 1 and a part of file 2.
+fn cancelled_in_file_2(server: &mut mockito::Server) -> (Env, Vec<RF>) {
+    let big: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+    let files = vec![
+        rf(9001, "Game (Disc 1).cue", b"disc one"),
+        rf(9002, "Game (Disc 2).cue", &big),
+    ];
+    let mocks = [
+        mock_detail(server, &files),
+        mock_file(server, &files[0]),
+        mock_file(server, &files[1]),
+    ];
+    let mut e = psx_game(&files);
+    let mut p = Fake::new();
+    p.cancel_above = Some(files[0].body.len() as u64);
+    let r = fetch(&e.paths, &mut e.state, &client(server), &e.rom, 0, &mut p).unwrap();
+    assert!(matches!(r, Fetched::Cancelled), "{r:?}");
+    for m in mocks {
+        m.remove();
+    }
+    (e, files)
+}
+
+#[test]
+fn dir_fetch_prunes_unlisted_stage_files() {
+    let mut server = mockito::Server::new();
+    let (mut e, files) = cancelled_in_file_2(&mut server);
+    let stage = e.paths.stage_dir(7);
+    fs::write(stage.join("old.bin"), b"stale").unwrap();
+    fs::write(stage.join("junk.part"), b"stale").unwrap();
+    mock_detail(&mut server, &files);
+    let one = mock_file(&mut server, &files[0]).expect(0);
+    mock_file(&mut server, &files[1]);
+    let mut p = Fake::new();
+    let r = fetch(&e.paths, &mut e.state, &client(&server), &e.rom, 0, &mut p).unwrap();
+    assert!(matches!(r, Fetched::Ready(_)), "{r:?}");
+    one.assert();
+    assert_eq!(
+        sorted_names(&e.rom),
+        ["Game (Disc 1).cue", "Game (Disc 2).cue", "Game.m3u"]
+    );
+    let m = manifest::read(&e.state.manifest_path(7)).unwrap().unwrap();
+    assert_eq!(m.files.len(), 3);
+}
+
+#[test]
+fn dir_fetch_wipes_stage_when_game_changed() {
+    let mut server = mockito::Server::new();
+    let (mut e, files) = cancelled_in_file_2(&mut server);
+    let size: u64 = files.iter().map(|f| f.body.len() as u64).sum();
+    let changed = Placeholder {
+        rom_id: 7,
+        sha1: Some("ab".repeat(20)),
+        size,
+    };
+    placeholder::write(&e.rom, &changed).unwrap();
+    mock_detail(&mut server, &files);
+    let one = mock_file(&mut server, &files[0]).expect(1);
+    let two = server
+        .mock("GET", file_url(&files[1]).as_str())
+        .match_header("range", mockito::Matcher::Missing)
+        .with_status(200)
+        .with_body(&files[1].body)
+        .create();
+    let mut p = Fake::new();
+    let r = fetch(&e.paths, &mut e.state, &client(&server), &e.rom, 0, &mut p).unwrap();
+    assert!(matches!(r, Fetched::Ready(_)), "{r:?}");
+    one.assert();
+    two.assert();
 }

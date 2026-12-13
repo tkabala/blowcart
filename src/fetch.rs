@@ -275,10 +275,13 @@ fn fetch_dir(
         [_] => None,
         _ => bail!("RomM lists several .m3u files for this game"),
     };
+    if files.iter().any(|f| f.file_name == STAGE_STAMP) {
+        bail!("RomM lists a file named {STAGE_STAMP:?}: refusing to write it");
+    }
 
     // A swap this game left half done (we hold its lock).
     swap::recover(rom_path)?;
-    fs::create_dir_all(stage).with_context(|| format!("creating {}", stage.display()))?;
+    prepare_stage(stage, ph, &files)?;
     let size_of = |p: &Path| fs::metadata(p).ok().map(|m| m.len());
     let finished = |f: &RomFile| size_of(&stage.join(&f.file_name)) == Some(f.file_size_bytes);
     let part_of = |f: &RomFile| stage.join(format!("{}.part", f.file_name));
@@ -311,10 +314,12 @@ fn fetch_dir(
                 .romm
                 .download_file(f.id, &f.file_name, &part, &mut |d, _| {
                     progress.update(base + d, Some(total))
-                })?;
+                })
+                .with_context(|| format!("downloading {}", f.file_name))?;
             if matches!(outcome, Download::Cancelled) {
                 return Ok(Fetched::Cancelled);
             }
+            progress.stage("verifying");
             match verify(&part, size, f.sha1_hash.as_deref()) {
                 Ok(()) => {
                     last_err = None;
@@ -338,17 +343,72 @@ fn fetch_dir(
     let m3u = stage.join(inner);
     match (&generated, m3us.first()) {
         (Some(text), _) => fsutil::write_atomic(&m3u, text.as_bytes())?,
+        // Through memory, not `fs::copy`: on a case-insensitive filesystem
+        // (exFAT SD cards) `game.M3U` and `Game.m3u` are the same file.
         (None, Some(theirs)) if theirs.file_name != inner => {
-            fs::copy(stage.join(&theirs.file_name), &m3u)
-                .with_context(|| format!("writing {}", m3u.display()))?;
+            let from = stage.join(&theirs.file_name);
+            let bytes = fs::read(&from).with_context(|| format!("reading {}", from.display()))?;
+            fsutil::write_atomic(&m3u, &bytes)?;
         }
         (None, _) => {}
     }
 
     progress.stage("installing");
+    let stamp = stage.join(STAGE_STAMP);
+    fs::remove_file(&stamp).with_context(|| format!("deleting {}", stamp.display()))?;
     swap::install_dir(stage, rom_path, ph, &SwapEnv::default())?;
-    manifest::write(manifest_path, &manifest::of_dir(rom_path)?)?;
+    // The game is in place now, whatever happens to its manifest: a missing
+    // manifest is a warning, and recovery can rebuild it from the folder.
+    let written = manifest::of_dir(rom_path).and_then(|m| manifest::write(manifest_path, &m));
+    if let Err(e) = written {
+        eprintln!(
+            "warning: {}: can't write the manifest: {e:#}",
+            rom_path.display()
+        );
+    }
     Ok(Fetched::Ready(rom_path.join(inner)))
+}
+
+/// Marks what game version a stage folder holds (`tmp/<id>/.blowcart-stage`).
+const STAGE_STAMP: &str = ".blowcart-stage";
+
+fn stamp_text(ph: &Placeholder) -> String {
+    format!("{} {}\n", ph.sha1.as_deref().unwrap_or("-"), ph.size)
+}
+
+/// Gets `stage` ready to resume a download of `files` for `ph`: emptied when
+/// it was stamped for another version of the game (or not at all), then
+/// cleared of anything but the listed files and their `.part`s, and stamped.
+fn prepare_stage(stage: &Path, ph: &Placeholder, files: &[RomFile]) -> Result<()> {
+    let stamp = stage.join(STAGE_STAMP);
+    let want = stamp_text(ph);
+    if fs::read_to_string(&stamp).ok().as_deref() != Some(want.as_str())
+        && fs::symlink_metadata(stage).is_ok()
+    {
+        fs::remove_dir_all(stage).with_context(|| format!("deleting {}", stage.display()))?;
+    }
+    fs::create_dir_all(stage).with_context(|| format!("creating {}", stage.display()))?;
+    let keep = |name: &str| {
+        name == STAGE_STAMP
+            || files.iter().any(|f| {
+                name == f.file_name || name.strip_suffix(".part").is_some_and(|n| n == f.file_name)
+            })
+    };
+    for entry in fs::read_dir(stage).with_context(|| format!("reading {}", stage.display()))? {
+        let entry = entry?;
+        let keep_it = entry.file_name().to_str().is_some_and(keep);
+        if keep_it {
+            continue;
+        }
+        let path = entry.path();
+        let gone = if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        };
+        gone.with_context(|| format!("deleting {}", path.display()))?;
+    }
+    fsutil::write_atomic(&stamp, want.as_bytes())
 }
 
 /// The file is still the placeholder the download started from (sync may have
