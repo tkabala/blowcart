@@ -1,0 +1,321 @@
+//! The download cache: which games to evict to make room (spec §6), and how.
+
+use std::fmt;
+use std::fs;
+use std::io::ErrorKind;
+
+use anyhow::{Context, Result, bail};
+
+use crate::config::gib;
+use crate::esde::gamelist;
+use crate::esde::paths::EsdePaths;
+use crate::fsutil;
+use crate::placeholder::{self, Placeholder};
+use crate::state::{GameRow, State, Status};
+use crate::sync::apply::remove_covers;
+
+/// A download that doesn't fit, even after evicting everything we may.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shortfall {
+    pub needed: u64,
+    pub free: u64,
+    pub min_free: u64,
+}
+
+impl fmt::Display for Shortfall {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "not enough free space: need {}, {} free, keeping {} free",
+            gib(self.needed),
+            gib(self.free),
+            gib(self.min_free)
+        )
+    }
+}
+
+impl std::error::Error for Shortfall {}
+
+/// Candidates in eviction order, oldest first: `local` games, then (when
+/// asked) `orphaned` ones; within each, by last played or else download time,
+/// never-touched first.
+fn candidates(rows: &[GameRow], protect: Option<u64>, include_orphaned: bool) -> Vec<&GameRow> {
+    let class = |r: &GameRow| match r.status {
+        Status::Local => Some(0),
+        Status::Orphaned if include_orphaned => Some(1),
+        _ => None,
+    };
+    let mut c: Vec<&GameRow> = rows
+        .iter()
+        .filter(|r| !r.pinned && Some(r.rom_id) != protect && class(r).is_some())
+        .collect();
+    c.sort_by_key(|r| (class(r), r.last_played.or(r.local_since), r.rom_id));
+    c
+}
+
+/// Takes games from `cands` until `free + freed >= goal`. The second value is
+/// whether the goal was reached; if not, every candidate is taken.
+fn take_until(cands: &[&GameRow], free: u64, goal: u128) -> (Vec<u64>, bool, u128) {
+    let mut have = free as u128;
+    let mut picked = vec![];
+    for r in cands {
+        if have >= goal {
+            break;
+        }
+        have += r.size as u128;
+        picked.push(r.rom_id);
+    }
+    (picked, have >= goal, have)
+}
+
+/// Picks the games to evict so a download of `needed` bytes leaves `min_free`
+/// free. Callers pass rows without the games whose lock is held. The floor
+/// only drives eviction: when it is out of reach but the download fits, every
+/// candidate is returned; `Err` only when it doesn't fit at all.
+pub fn plan_eviction(
+    rows: &[GameRow],
+    needed: u64,
+    free: u64,
+    min_free: u64,
+    protect: Option<u64>,
+    include_orphaned: bool,
+) -> Result<Vec<u64>, Shortfall> {
+    let cands = candidates(rows, protect, include_orphaned);
+    let goal = needed as u128 + min_free as u128;
+    let (picked, _, have) = take_until(&cands, free, goal);
+    if have >= needed as u128 {
+        Ok(picked)
+    } else {
+        Err(Shortfall {
+            needed,
+            free,
+            min_free,
+        })
+    }
+}
+
+/// Best effort for `cache trim`: evicts toward `min_free`, orphaned games
+/// after local ones. When the floor is out of reach it takes every candidate
+/// and says how short it fell.
+pub fn trim_plan(rows: &[GameRow], free: u64, min_free: u64) -> (Vec<u64>, Option<Shortfall>) {
+    let cands = candidates(rows, None, true);
+    let (picked, reached, _) = take_until(&cands, free, min_free as u128);
+    let shortfall = (!reached).then_some(Shortfall {
+        needed: 0,
+        free,
+        min_free,
+    });
+    (picked, shortfall)
+}
+
+/// Turns a downloaded game back into its placeholder (spec §6). The gamelist
+/// entry is left alone, so favorites and play counts survive.
+pub fn evict_local(paths: &EsdePaths, state: &mut State, row: &GameRow) -> Result<()> {
+    if row.status != Status::Local {
+        bail!("{} is not a downloaded game", row.rel_path);
+    }
+    let Some(_lock) = fsutil::try_game_lock(paths, row.rom_id)
+        .with_context(|| format!("locking game {}", row.rom_id))?
+    else {
+        bail!("{} is in use", row.rel_path);
+    };
+    let path = paths.system_dir(&row.system).join(&row.rel_path);
+    if !placeholder::is_placeholder(&path) {
+        delete_game(&path)?;
+    }
+    let ph = Placeholder {
+        rom_id: row.rom_id,
+        sha1: row.sha1.clone(),
+        size: row.size,
+    };
+    placeholder::write(&path, &ph)
+        .with_context(|| format!("writing the placeholder {}", path.display()))?;
+    state.set_remote(row.rom_id)?;
+    remove_manifest(state, row.rom_id)
+}
+
+/// Deletes a game gone from RomM: its files, our gamelist entry, covers,
+/// manifest and row. The caller guarantees ES-DE isn't running.
+pub fn evict_orphaned(paths: &EsdePaths, state: &mut State, row: &GameRow) -> Result<()> {
+    if row.status != Status::Orphaned {
+        bail!("{} is not an orphaned game", row.rel_path);
+    }
+    let Some(_lock) = fsutil::try_game_lock(paths, row.rom_id)
+        .with_context(|| format!("locking game {}", row.rom_id))?
+    else {
+        bail!("{} is in use", row.rel_path);
+    };
+    delete_game(&paths.system_dir(&row.system).join(&row.rel_path))?;
+
+    let list = paths.gamelist(&row.system);
+    match fs::read_to_string(&list) {
+        Ok(text) => {
+            let merged = gamelist::merge(Some(&text), &[], std::slice::from_ref(&row.rel_path))?;
+            fsutil::write_atomic(&list, merged.as_bytes())?;
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("reading {}", list.display())),
+    }
+    remove_covers(paths, &row.system, &row.rel_path, None);
+    remove_manifest(state, row.rom_id)?;
+    state.remove(row.rom_id)
+}
+
+/// Removes a file, or a folder with everything in it. Already gone is fine.
+fn delete_game(path: &std::path::Path) -> Result<()> {
+    let gone = match fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+        Err(e) => Err(e),
+    };
+    match gone {
+        Err(e) if e.kind() != ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("deleting {}", path.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn remove_manifest(state: &State, rom_id: u64) -> Result<()> {
+    let m = state.manifest_path(rom_id);
+    match fs::remove_file(&m) {
+        Err(e) if e.kind() != ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("deleting {}", m.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::Layout;
+
+    fn row(id: u64, status: Status, size: u64, played: Option<i64>, since: Option<i64>) -> GameRow {
+        GameRow {
+            rom_id: id,
+            system: "snes".into(),
+            rel_path: format!("{id}.sfc"),
+            sha1: None,
+            size,
+            status,
+            pinned: false,
+            last_played: played,
+            layout: Layout::File,
+            local_since: since,
+        }
+    }
+
+    fn local(id: u64, size: u64, played: Option<i64>, since: Option<i64>) -> GameRow {
+        row(id, Status::Local, size, played, since)
+    }
+
+    #[test]
+    fn order_last_played_then_local_since() {
+        let rows = [
+            local(1, 10, Some(9), Some(1)),
+            local(2, 10, Some(5), Some(1)),
+            local(3, 10, None, Some(3)),
+        ];
+        assert_eq!(
+            plan_eviction(&rows, 30, 0, 0, None, false).unwrap(),
+            [3, 2, 1]
+        );
+    }
+
+    #[test]
+    fn stops_at_floor() {
+        let rows = [local(1, 10, Some(1), None), local(2, 10, Some(2), None)];
+        // free 0, need 5, floor 10: one game gets 10 >= 15? no; two: 20 >= 15.
+        assert_eq!(plan_eviction(&rows, 5, 0, 10, None, false).unwrap(), [1, 2]);
+        // floor 5: one game is 10 >= 10.
+        assert_eq!(plan_eviction(&rows, 5, 0, 5, None, false).unwrap(), [1]);
+    }
+
+    #[test]
+    fn already_enough_is_empty() {
+        let rows = [local(1, 10, Some(1), None)];
+        assert!(
+            plan_eviction(&rows, 5, 20, 15, None, false)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn protects() {
+        let mut pinned = local(1, 10, Some(1), None);
+        pinned.pinned = true;
+        let rows = [
+            pinned,
+            local(2, 10, Some(2), None),
+            row(3, Status::Downloading, 10, None, None),
+            row(4, Status::Remote, 10, None, None),
+            local(5, 10, Some(3), None),
+        ];
+        assert_eq!(plan_eviction(&rows, 10, 0, 0, Some(2), false).unwrap(), [5]);
+    }
+
+    #[test]
+    fn never_evicts_linked() {
+        let rows = [row(1, Status::LinkedLocal, 100, None, None)];
+        assert!(plan_eviction(&rows, 10, 0, 0, None, true).is_err());
+        assert!(plan_eviction(&rows, 10, 0, 0, None, false).is_err());
+    }
+
+    #[test]
+    fn floor_out_of_reach_but_fits_evicts_all() {
+        let rows = [local(1, 10, Some(1), None), local(2, 10, Some(2), None)];
+        // need 15, free 5: fits after both (25 >= 15) but the floor of 100 is out of reach.
+        assert_eq!(
+            plan_eviction(&rows, 15, 5, 100, None, false).unwrap(),
+            [1, 2]
+        );
+    }
+
+    #[test]
+    fn not_enough_is_err_and_empty() {
+        let rows = [local(1, 10, Some(1), None)];
+        let err = plan_eviction(&rows, 50, 5, 7, None, false).unwrap_err();
+        assert_eq!(
+            err,
+            Shortfall {
+                needed: 50,
+                free: 5,
+                min_free: 7
+            }
+        );
+        assert!(err.to_string().starts_with("not enough free space: need "));
+    }
+
+    #[test]
+    fn orphaned_only_when_included_and_last() {
+        let rows = [
+            row(1, Status::Orphaned, 10, None, Some(0)),
+            local(2, 10, Some(100), None),
+        ];
+        assert_eq!(plan_eviction(&rows, 10, 0, 0, None, false).unwrap(), [2]);
+        assert_eq!(plan_eviction(&rows, 20, 0, 0, None, true).unwrap(), [2, 1]);
+    }
+
+    #[test]
+    fn trim_best_effort() {
+        let rows = [
+            local(1, 10, Some(1), None),
+            row(2, Status::Orphaned, 10, None, None),
+        ];
+        let (ids, short) = trim_plan(&rows, 0, 100);
+        assert_eq!(ids, [1, 2]);
+        assert_eq!(
+            short,
+            Some(Shortfall {
+                needed: 0,
+                free: 0,
+                min_free: 100
+            })
+        );
+        let (ids, short) = trim_plan(&rows, 0, 10);
+        assert_eq!(ids, [1]);
+        assert_eq!(short, None);
+    }
+}

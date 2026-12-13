@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 
+use crate::cache;
+use crate::config::gib;
 use crate::esde::paths::EsdePaths;
 use crate::fsutil;
 use crate::layout::{self, Launch};
@@ -73,8 +75,7 @@ pub fn fetch_with(
     state: &mut State,
     romm: &Romm,
     rom_path: &Path,
-    // Drives eviction (spec §6), not yet.
-    _min_free: u64,
+    min_free: u64,
     progress: &mut dyn Progress,
     env: &FetchEnv,
 ) -> Result<Fetched> {
@@ -104,12 +105,16 @@ pub fn fetch_with(
         romm,
         ph: &ph,
         rom_path,
-        system_dir: &system_dir,
         env,
     };
     let manifest = state.manifest_path(ph.rom_id);
     let mut started = false;
-    let mut begin = || -> Result<()> {
+    let mut begin = |bytes: u64, progress: &mut dyn Progress| -> Result<()> {
+        let needed = bytes + HEADROOM;
+        let free = (env.free_space)(&system_dir);
+        if free < needed.saturating_add(min_free) {
+            make_room(paths, state, ph.rom_id, needed, free, min_free, progress)?;
+        }
         state.set_status(ph.rom_id, Status::Downloading)?;
         started = true;
         Ok(())
@@ -158,7 +163,19 @@ pub fn fetch_with(
                 romm.download_file(zip.id, &zip.file_name, dest, cb)
             };
             let stage = paths.stage_dir(ph.rom_id);
-            fetch_unpack(&job, &part, &get, &stage, &manifest, progress, &mut begin)
+            // The zip and what comes out of it sit on disk together.
+            let unpacked = zip
+                .archive_members
+                .iter()
+                .flatten()
+                .map(|m| m.size)
+                .sum::<u64>();
+            let unpack = Unpack {
+                stage: &stage,
+                manifest_path: &manifest,
+                unpacked,
+            };
+            fetch_unpack(&job, &part, &get, &unpack, progress, &mut begin)
         })(),
     };
     match result {
@@ -175,6 +192,9 @@ pub fn fetch_with(
     }
 }
 
+/// Called with the bytes about to be downloaded: frees space, then marks the
+/// game as downloading.
+type Begin<'a> = dyn FnMut(u64, &mut dyn Progress) -> Result<()> + 'a;
 type OnProgress<'a> = dyn FnMut(u64, Option<u64>) -> Flow + 'a;
 /// Downloads one file into the given path, resuming it if it exists.
 type Get<'a> = dyn Fn(&Path, &mut OnProgress) -> Result<Download> + 'a;
@@ -184,24 +204,43 @@ struct Job<'a> {
     romm: &'a Romm,
     ph: &'a Placeholder,
     rom_path: &'a Path,
-    system_dir: &'a Path,
     env: &'a FetchEnv<'a>,
 }
 
-impl Job<'_> {
-    /// Fails unless `bytes` more (plus headroom) fit where the game goes.
-    fn check_space(&self, bytes: u64) -> Result<()> {
-        let needed = bytes + HEADROOM;
-        let free = (self.env.free_space)(self.system_dir);
-        if free < needed {
-            bail!(
-                "not enough free space: need {} MB, {} MB free",
-                needed / MIB,
-                free / MIB
-            );
-        }
-        Ok(())
+/// Evicts the games `cache::plan_eviction` picks so `needed` bytes fit
+/// (spec §6). Fails, evicting nothing, when they can't.
+fn make_room(
+    paths: &EsdePaths,
+    state: &mut State,
+    launched: u64,
+    needed: u64,
+    free: u64,
+    min_free: u64,
+    progress: &mut dyn Progress,
+) -> Result<()> {
+    let rows: Vec<_> = state
+        .all()?
+        .into_iter()
+        .filter(|r| !fsutil::lock_held(paths, r.rom_id))
+        .collect();
+    let ids = cache::plan_eviction(&rows, needed, free, min_free, Some(launched), false)?;
+    if ids.is_empty() {
+        return Ok(());
     }
+    let victims: Vec<_> = rows.iter().filter(|r| ids.contains(&r.rom_id)).collect();
+    let n = victims.len();
+    let bytes: u64 = victims.iter().map(|r| r.size).sum();
+    progress.stage(&format!(
+        "Freeing space: removing {n} game{} ({})",
+        if n == 1 { "" } else { "s" },
+        gib(bytes)
+    ));
+    for id in ids {
+        if let Some(row) = victims.iter().find(|r| r.rom_id == id) {
+            cache::evict_local(paths, state, row)?;
+        }
+    }
+    Ok(())
 }
 
 /// RomM's file list for a game, refused when it is empty or has a name we
@@ -225,9 +264,9 @@ fn fetch_file(
     part: &Path,
     get: &Get,
     progress: &mut dyn Progress,
-    begin: &mut dyn FnMut() -> Result<()>,
+    begin: &mut Begin,
 ) -> Result<Fetched> {
-    if !download_verified(job, part, get, progress, begin)? {
+    if !download_verified(job, part, get, 0, progress, begin)? {
         return Ok(Fetched::Cancelled);
     }
     let (ph, rom_path) = (job.ph, job.rom_path);
@@ -242,18 +281,19 @@ fn fetch_file(
 
 /// Downloads the placeholder's one file into `part` (resuming it) and checks
 /// it against the placeholder's size and SHA-1, retrying once. False when
-/// the user cancelled.
+/// the user cancelled. `extra` is further space the game needs once the
+/// download is done.
 fn download_verified(
     job: &Job,
     part: &Path,
     get: &Get,
+    extra: u64,
     progress: &mut dyn Progress,
-    begin: &mut dyn FnMut() -> Result<()>,
+    begin: &mut Begin,
 ) -> Result<bool> {
     let ph = job.ph;
     let have = fs::metadata(part).map(|m| m.len()).unwrap_or(0);
-    job.check_space(ph.size.saturating_sub(have))?;
-    begin()?;
+    begin(ph.size.saturating_sub(have) + extra, progress)?;
 
     if fs::metadata(part).is_ok_and(|m| m.len() > ph.size) {
         let _ = fs::remove_file(part);
@@ -282,6 +322,14 @@ fn download_verified(
     }
 }
 
+#[derive(Clone, Copy)]
+struct Unpack<'a> {
+    stage: &'a Path,
+    manifest_path: &'a Path,
+    /// Total size of the zip's members.
+    unpacked: u64,
+}
+
 /// A zip the system can't read (spec §5.2): downloaded to `part`, unpacked
 /// into `stage`; one member goes over the placeholder, several become a
 /// folder named like the placeholder. `part` is deleted once the game is in
@@ -290,12 +338,16 @@ fn fetch_unpack(
     job: &Job,
     part: &Path,
     get: &Get,
-    stage: &Path,
-    manifest_path: &Path,
+    unpack: &Unpack,
     progress: &mut dyn Progress,
-    begin: &mut dyn FnMut() -> Result<()>,
+    begin: &mut Begin,
 ) -> Result<Fetched> {
-    if !download_verified(job, part, get, progress, begin)? {
+    let Unpack {
+        stage,
+        manifest_path,
+        unpacked,
+    } = *unpack;
+    if !download_verified(job, part, get, unpacked, progress, begin)? {
         return Ok(Fetched::Cancelled);
     }
     progress.stage("unpacking");
@@ -402,7 +454,7 @@ fn fetch_dir(
     stage: &Path,
     manifest_path: &Path,
     progress: &mut dyn Progress,
-    begin: &mut dyn FnMut() -> Result<()>,
+    begin: &mut Begin,
 ) -> Result<Fetched> {
     let (ph, rom_path) = (job.ph, job.rom_path);
     let inner = rom_path
@@ -443,8 +495,7 @@ fn fetch_dir(
             f.file_size_bytes.saturating_sub(have)
         })
         .sum();
-    job.check_space(left)?;
-    begin()?;
+    begin(left, progress)?;
 
     let mut base = 0;
     for f in &files {

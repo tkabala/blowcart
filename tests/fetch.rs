@@ -20,6 +20,7 @@ struct Fake {
     cancel_above: Option<u64>,
     updates: Vec<(u64, Option<u64>)>,
     errors: Vec<String>,
+    stages: Vec<String>,
 }
 
 impl Fake {
@@ -29,12 +30,15 @@ impl Fake {
             cancel_above: None,
             updates: vec![],
             errors: vec![],
+            stages: vec![],
         }
     }
 }
 
 impl Progress for Fake {
-    fn stage(&mut self, _text: &str) {}
+    fn stage(&mut self, text: &str) {
+        self.stages.push(text.to_string());
+    }
     fn update(&mut self, done: u64, total: Option<u64>) -> Flow {
         self.updates.push((done, total));
         if self.cancel || self.cancel_above.is_some_and(|n| done > n) {
@@ -320,7 +324,10 @@ fn fetch_not_enough_space() {
     let msg = format!("{err:#}");
     // Measured where the game goes, not in tmp/.
     assert_eq!(asked.into_inner(), Some(e.paths.system_dir("snes")));
-    assert!(msg.contains("164 MB") && msg.contains("50 MB"), "{msg}");
+    assert!(
+        msg.contains("need 0.2 GiB, 0.0 GiB free, keeping 0.0 GiB free"),
+        "{msg}"
+    );
     assert_eq!(status(&e), Status::Remote);
     let _ = env_default();
 }
@@ -987,4 +994,117 @@ fn unpack_unsafe_zip_fails_and_drops_it() {
     assert_eq!(tmp_leftovers(&e), Vec::<String>::new());
     assert!(placeholder::read(&e.rom).unwrap().is_some());
     assert_eq!(status(&e), Status::Remote);
+}
+
+// ---- eviction ----
+
+const HEADROOM: u64 = 64 * 1024 * 1024;
+
+/// A downloaded game 8/9 in the snes folder: 10 real bytes, a manifest.
+fn add_local(e: &mut Env, id: u64, played: Option<i64>) -> PathBuf {
+    let name = format!("L{id}.sfc");
+    let path = e.paths.system_dir("snes").join(&name);
+    fs::write(&path, b"0123456789").unwrap();
+    e.state
+        .upsert(&GameRow {
+            rom_id: id,
+            system: "snes".into(),
+            rel_path: name,
+            sha1: Some(format!("{id:040x}")),
+            size: 10,
+            status: Status::Local,
+            pinned: false,
+            last_played: played,
+            layout: Layout::File,
+            local_since: Some(1),
+        })
+        .unwrap();
+    let m = e.state.manifest_path(id);
+    fs::create_dir_all(m.parent().unwrap()).unwrap();
+    fs::write(&m, "{}").unwrap();
+    path
+}
+
+fn run_with_free(
+    e: &mut Env,
+    server: &mockito::Server,
+    free: u64,
+    min_free: u64,
+    p: &mut Fake,
+) -> anyhow::Result<Fetched> {
+    let free = move |_: &Path| free;
+    let env = FetchEnv {
+        free_space: &free,
+        ..FetchEnv::default()
+    };
+    fetch_with(
+        &e.paths,
+        &mut e.state,
+        &client(server),
+        &e.rom,
+        min_free,
+        p,
+        &env,
+    )
+}
+
+#[test]
+fn launch_evicts_oldest() {
+    let mut server = mockito::Server::new();
+    mock_ok(&mut server, BODY);
+    let mut e = good();
+    let a = add_local(&mut e, 8, Some(5));
+    let b = add_local(&mut e, 9, Some(1));
+    let mut p = Fake::new();
+    let free = HEADROOM + BODY.len() as u64 - 5;
+    run_with_free(&mut e, &server, free, 0, &mut p).unwrap();
+    assert_eq!(fs::read(&a).unwrap(), b"0123456789");
+    assert!(placeholder::is_placeholder(&b));
+    assert_eq!(placeholder::read(&b).unwrap().unwrap().rom_id, 9);
+    let row = e.state.by_rom_id(9).unwrap().unwrap();
+    assert_eq!((row.status, row.local_since), (Status::Remote, None));
+    assert!(!e.state.manifest_path(9).exists());
+    assert!(e.state.manifest_path(8).exists());
+    assert!(
+        p.stages
+            .iter()
+            .any(|s| s.starts_with("Freeing space: removing 1 game ")),
+        "{:?}",
+        p.stages
+    );
+    assert_eq!(fs::read(&e.rom).unwrap(), BODY);
+}
+
+#[test]
+fn launch_shortfall_evicts_nothing() {
+    let server = mockito::Server::new();
+    let mut e = good();
+    let mut p = Fake::new();
+    let err = run_with_free(&mut e, &server, 5, 0, &mut p).unwrap_err();
+    assert!(format!("{err:#}").contains("need"), "{err:#}");
+    assert!(placeholder::is_placeholder(&e.rom));
+    assert_eq!(status(&e), Status::Remote);
+}
+
+#[test]
+fn launch_shortfall_keeps_candidates() {
+    let server = mockito::Server::new();
+    let mut e = good();
+    let a = add_local(&mut e, 8, Some(5));
+    let mut p = Fake::new();
+    run_with_free(&mut e, &server, 0, 0, &mut p).unwrap_err();
+    assert_eq!(fs::read(&a).unwrap(), b"0123456789");
+    assert_eq!(e.state.by_rom_id(8).unwrap().unwrap().status, Status::Local);
+}
+
+#[test]
+fn launch_below_floor_still_downloads() {
+    let mut server = mockito::Server::new();
+    mock_ok(&mut server, BODY);
+    let mut e = good();
+    let mut p = Fake::new();
+    let free = HEADROOM + BODY.len() as u64 + 1;
+    run_with_free(&mut e, &server, free, 20 << 30, &mut p).unwrap();
+    assert_eq!(fs::read(&e.rom).unwrap(), BODY);
+    assert!(!p.stages.iter().any(|s| s.starts_with("Freeing")));
 }

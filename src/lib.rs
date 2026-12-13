@@ -1,5 +1,6 @@
 //! blowcart: your whole RomM library in ES-DE.
 
+pub mod cache;
 pub mod cli;
 pub mod config;
 pub mod doctor;

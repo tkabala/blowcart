@@ -419,7 +419,7 @@ fn cover_ext(rom: &Rom) -> &str {
 /// Deletes the cover we wrote for `rel`: the one with extension `ext`, or
 /// with any extension we could have written when the game isn't known.
 /// A missing cover is fine.
-fn remove_covers(paths: &EsdePaths, system: &str, rel: &str, ext: Option<&str>) {
+pub(crate) fn remove_covers(paths: &EsdePaths, system: &str, rel: &str, ext: Option<&str>) {
     let exts = match ext {
         Some(ext) => vec![ext],
         None => vec!["png", "jpg", "jpeg", "webp"],
@@ -430,7 +430,7 @@ fn remove_covers(paths: &EsdePaths, system: &str, rel: &str, ext: Option<&str>) 
 }
 
 /// The file name without its extension, as ES-DE names media files.
-fn stem(rel: &str) -> &str {
+pub(crate) fn stem(rel: &str) -> &str {
     match rel.rsplit_once('.') {
         Some((stem, _)) if !stem.is_empty() => stem,
         _ => rel,

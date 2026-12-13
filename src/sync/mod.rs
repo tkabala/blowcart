@@ -1,7 +1,7 @@
 //! Library sync (spec §5.1): a pure `plan` from RomM + state + filesystem to a
 //! list of actions, and `apply` to carry them out.
 
-mod apply;
+pub(crate) mod apply;
 mod plan;
 
 pub use apply::{RealFs, Summary, apply, skip_warning};
