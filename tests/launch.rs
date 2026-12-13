@@ -435,3 +435,223 @@ fn fast_path_not_blocked_by_writer() {
     assert!(t.elapsed() < std::time::Duration::from_secs(3));
     drop(writer);
 }
+
+// ---- folder games ----
+
+fn psx_dir(e: &Env) -> PathBuf {
+    let d = e.h().join("Emulation/roms/psx");
+    fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn folder_row(layout: Layout, status: Status, rel: &str) -> GameRow {
+    GameRow {
+        rom_id: 7,
+        system: "psx".into(),
+        rel_path: rel.into(),
+        sha1: None,
+        size: 7,
+        status,
+        pinned: false,
+        last_played: None,
+        layout,
+        local_since: None,
+    }
+}
+
+fn folder_placeholder(path: &Path) {
+    placeholder::write(
+        path,
+        &Placeholder {
+            rom_id: 7,
+            sha1: None,
+            size: 7,
+        },
+    )
+    .unwrap();
+}
+
+/// Mocks the detail call and one file of game 7 (cue + bin as one file each).
+fn mock_folder_game(server: &mut mockito::Server) -> Vec<mockito::Mock> {
+    let files = [
+        (9001u64, "Game.cue", &b"cue!"[..]),
+        (9002, "Game.bin", b"bin"),
+    ];
+    let list: Vec<_> = files
+        .iter()
+        .map(|(id, name, body)| {
+            serde_json::json!({
+                "id": id, "file_name": name,
+                "file_size_bytes": body.len(), "sha1_hash": sha1_hex(body),
+            })
+        })
+        .collect();
+    let mut mocks = vec![
+        server
+            .mock("GET", "/api/roms/7")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(serde_json::json!({ "id": 7, "files": list }).to_string())
+            .create(),
+    ];
+    for (id, name, body) in files {
+        mocks.push(
+            server
+                .mock(
+                    "GET",
+                    format!("/api/roms/{id}/files/content/{name}").as_str(),
+                )
+                .with_status(200)
+                .with_body(body)
+                .create(),
+        );
+    }
+    mocks
+}
+
+#[test]
+fn folder_placeholder_launch_gets_inner_path() {
+    let e = Env::new();
+    let psx = psx_dir(&e);
+    let rom = psx.join("Game.m3u");
+    folder_placeholder(&rom);
+    State::open(&e.state_path())
+        .unwrap()
+        .upsert(&folder_row(Layout::M3uDir, Status::Remote, "Game.m3u"))
+        .unwrap();
+    let mut server = mockito::Server::new();
+    let _m = mock_folder_game(&mut server);
+    e.config(&server.url());
+    let out = e.h().join("out");
+    let o = e
+        .cmd()
+        .arg("launch")
+        .arg(&rom)
+        .arg("--")
+        .args(args_script(&out))
+        .arg(&rom)
+        .output()
+        .unwrap();
+    assert_eq!(
+        o.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&out).unwrap(),
+        format!("{}|", rom.join("Game.m3u").display())
+    );
+    let row = e.row_now();
+    assert_eq!(row.status, Status::Local);
+    assert!(row.last_played.is_some());
+}
+
+#[test]
+fn downloaded_folder_fast_path() {
+    let e = Env::new();
+    let psx = psx_dir(&e);
+    let rom = psx.join("Game.m3u");
+    fs::create_dir_all(&rom).unwrap();
+    fs::write(rom.join("Game.m3u"), "Game.cue\n").unwrap();
+    State::open(&e.state_path())
+        .unwrap()
+        .upsert(&folder_row(Layout::M3uDir, Status::Local, "Game.m3u"))
+        .unwrap();
+    let mut server = mockito::Server::new();
+    let m = server.mock("GET", mockito::Matcher::Any).expect(0).create();
+    e.config(&server.url());
+    let inner = rom.join("Game.m3u");
+    let out = e.h().join("out");
+    let o = e
+        .cmd()
+        .arg("launch")
+        .arg(&inner)
+        .arg("--")
+        .args(args_script(&out))
+        .arg(&inner)
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(3));
+    assert_eq!(
+        fs::read_to_string(&out).unwrap(),
+        format!("{}|", inner.display())
+    );
+    assert!(e.row_now().last_played.is_some());
+    m.assert();
+}
+
+#[test]
+fn linked_folder_runs_untouched() {
+    let e = Env::new();
+    let psx = psx_dir(&e);
+    let dir = psx.join("Crash.m3u");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("Crash.m3u"), "Crash.cue\n").unwrap();
+    fs::write(dir.join("Crash.cue"), "x").unwrap();
+    State::open(&e.state_path())
+        .unwrap()
+        .upsert(&folder_row(
+            Layout::M3uDir,
+            Status::LinkedLocal,
+            "Crash.m3u",
+        ))
+        .unwrap();
+    let inner = dir.join("Crash.m3u");
+    let out = e.h().join("out");
+    let o = e
+        .cmd()
+        .arg("launch")
+        .arg(&inner)
+        .arg("--")
+        .args(args_script(&out))
+        .arg(&inner)
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(3));
+    assert_eq!(
+        fs::read_to_string(&out).unwrap(),
+        format!("{}|", inner.display())
+    );
+    assert!(e.row_now().last_played.is_some());
+    assert_eq!(fs::read_to_string(&inner).unwrap(), "Crash.cue\n");
+    assert!(dir.join("Crash.cue").exists());
+    assert!(!dir.join("Crash.bin").exists());
+}
+
+#[test]
+fn launch_recovers_interrupted_swap() {
+    let e = Env::new();
+    let psx = psx_dir(&e);
+    let rom = psx.join("Game.m3u");
+    folder_placeholder(&psx.join("Game.m3u.blowcart-old"));
+    State::open(&e.state_path())
+        .unwrap()
+        .upsert(&folder_row(Layout::M3uDir, Status::Remote, "Game.m3u"))
+        .unwrap();
+    let mut server = mockito::Server::new();
+    let _m = mock_folder_game(&mut server);
+    e.config(&server.url());
+    let out = e.h().join("out");
+    let o = e
+        .cmd()
+        .arg("launch")
+        .arg(&rom)
+        .arg("--")
+        .args(args_script(&out))
+        .arg(&rom)
+        .output()
+        .unwrap();
+    assert_eq!(
+        o.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&out).unwrap(),
+        format!("{}|", rom.join("Game.m3u").display())
+    );
+    assert!(!psx.join("Game.m3u.blowcart-old").exists());
+    assert_eq!(e.row_now().status, Status::Local);
+}

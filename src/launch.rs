@@ -17,9 +17,11 @@ use crate::cli::{config_path, connect, home, state_path};
 use crate::config::{self, EsdeOverrides};
 use crate::esde::paths::{self, EsdePaths};
 use crate::fetch::{self, Fetched};
+use crate::fsutil;
 use crate::placeholder::{self, Placeholder};
 use crate::progress::{self, Progress, StderrProgress};
 use crate::state::{GameRow, State, Status};
+use crate::swap;
 
 /// Whether two paths name the same file: same device and inode, or the same
 /// canonical path.
@@ -40,25 +42,66 @@ pub(crate) fn now() -> i64 {
         .unwrap_or(0)
 }
 
-/// Finds the state row for a real file at `rom`: by relative path when it is
-/// under the ROM directory, else by being the same file.
-fn local_row(state: &State, paths: &EsdePaths, rom: &Path) -> Option<GameRow> {
+/// Finds the state row (any status) for the file at `rom`: by relative path
+/// under the ROM directory, with `<sys>/X/X` meaning the folder game `X` when
+/// `<sys>/X` is a directory; else by being the same file.
+pub(crate) fn row_for_path(state: &State, paths: &EsdePaths, rom: &Path) -> Option<GameRow> {
     if let Ok(rel) = rom.strip_prefix(&paths.roms_dir) {
         let mut parts = rel.components();
         if let (Some(sys), rest) = (parts.next(), parts.as_path())
             && let (Some(sys), Some(rest)) = (sys.as_os_str().to_str(), rest.to_str())
-            && let Ok(Some(row)) = state.by_path(sys, rest)
-            && matches!(row.status, Status::Local | Status::LinkedLocal)
         {
-            return Some(row);
+            if let Ok(Some(row)) = state.by_path(sys, rest) {
+                return Some(row);
+            }
+            let mut inner = Path::new(rest).components();
+            if let (Some(a), Some(b), None) = (inner.next(), inner.next(), inner.next())
+                && a == b
+                && let Some(x) = a.as_os_str().to_str()
+                && paths.system_dir(sys).join(x).is_dir()
+                && let Ok(Some(row)) = state.by_path(sys, x)
+            {
+                return Some(row);
+            }
         }
     }
     let name = rom.file_name()?;
     state.all().ok()?.into_iter().find(|row| {
-        matches!(row.status, Status::Local | Status::LinkedLocal)
-            && Path::new(&row.rel_path).file_name() == Some(name)
+        Path::new(&row.rel_path).file_name() == Some(name)
             && same_file(&paths.system_dir(&row.system).join(&row.rel_path), rom)
     })
+}
+
+/// `cmd` with every entry equal to `from` replaced by `to`.
+fn substitute(cmd: &[OsString], from: &Path, to: &Path) -> Vec<OsString> {
+    cmd.iter()
+        .map(|a| {
+            if a.as_os_str() == from.as_os_str() {
+                to.as_os_str().to_owned()
+            } else {
+                a.clone()
+            }
+        })
+        .collect()
+}
+
+/// Finishes or undoes a swap that was interrupted at `rom`, if nobody holds
+/// the game's lock. Best effort and silent: any failure falls through to the
+/// normal flow.
+fn recover_swap(rom: &Path) {
+    if fs::symlink_metadata(swap::old_path(rom)).is_err()
+        && fs::symlink_metadata(swap::new_path(rom)).is_err()
+    {
+        return;
+    }
+    let Ok(paths) = esde_paths() else { return };
+    let ph = [rom.to_path_buf(), swap::old_path(rom)]
+        .iter()
+        .find_map(|p| placeholder::read(p).ok().flatten());
+    let Some(ph) = ph else { return };
+    if let Ok(Some(_lock)) = fsutil::try_game_lock(&paths, ph.rom_id) {
+        let _ = swap::recover(rom);
+    }
 }
 
 fn esde_paths() -> Result<EsdePaths> {
@@ -84,7 +127,8 @@ fn fast_path_lookup(rom: &Path) -> Option<GameRow> {
         .or_else(|_| State::open(&db))
         .ok()?;
     let paths = esde_paths().ok()?;
-    local_row(&state, &paths, rom)
+    row_for_path(&state, &paths, rom)
+        .filter(|row| matches!(row.status, Status::Local | Status::LinkedLocal))
 }
 
 /// Records a play after the command ran. Best effort, and never waits long.
@@ -131,6 +175,7 @@ fn exec(cmd: &[OsString]) -> i32 {
 }
 
 pub fn run(rom: &Path, cmd: &[OsString]) -> i32 {
+    recover_swap(rom);
     let ph = match placeholder::read(rom) {
         Ok(None) => {
             return match fast_path_lookup(rom) {
@@ -153,7 +198,7 @@ pub fn run(rom: &Path, cmd: &[OsString]) -> i32 {
         .unwrap_or_default();
     let mut progress = progress::open(&stem);
     let fetched = prepare(rom, &ph, progress.as_mut());
-    let (mut state, rom_id) = match fetched {
+    let (mut state, rom_id, ready) = match fetched {
         Ok(Some(v)) => v,
         Ok(None) => return 1,
         Err(e) => {
@@ -164,7 +209,11 @@ pub fn run(rom: &Path, cmd: &[OsString]) -> i32 {
     // The zenity window closes on drop; it must be gone before the game starts.
     drop(progress);
 
-    let code = spawn_wait(cmd);
+    let code = if ready == rom {
+        spawn_wait(cmd)
+    } else {
+        spawn_wait(&substitute(cmd, rom, &ready))
+    };
     let _ = state.set_last_played(rom_id, now());
     code
 }
@@ -174,7 +223,7 @@ fn prepare(
     rom: &Path,
     ph: &Placeholder,
     progress: &mut dyn Progress,
-) -> Result<Option<(State, u64)>> {
+) -> Result<Option<(State, u64, PathBuf)>> {
     let (cfg, romm) = connect()?;
     let paths = paths::discover(&home(), &cfg.esde)?;
     let mut state = State::open(&state_path())?;
@@ -187,7 +236,14 @@ fn prepare(
         cfg.cache.min_free.bytes,
         progress,
     )? {
-        Fetched::Ready(_) => Ok(Some((state, ph.rom_id))),
+        Fetched::Ready(ready) => {
+            // Report the launch path under the route the caller used.
+            let ready = match ready.strip_prefix(&expected) {
+                Ok(inner) => rom.join(inner),
+                Err(_) => ready,
+            };
+            Ok(Some((state, ph.rom_id, ready)))
+        }
         Fetched::Cancelled => Ok(None),
     }
 }
