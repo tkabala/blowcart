@@ -40,6 +40,9 @@ pub struct FetchEnv<'a> {
     pub after_copy: &'a dyn Fn(),
     /// The filesystem a folder is on. The default is `fsutil::device_of`.
     pub device: &'a dyn Fn(&Path) -> Option<u64>,
+    /// Every rename of a folder swap (`SwapEnv::rename`). The default is
+    /// `fs::rename`.
+    pub swap_rename: &'a dyn Fn(&Path, &Path) -> io::Result<()>,
 }
 
 fn real_free_space(p: &Path) -> u64 {
@@ -54,6 +57,7 @@ impl Default for FetchEnv<'static> {
             rename: &|a, b| fs::rename(a, b),
             after_copy: &|| {},
             device: &fsutil::device_of,
+            swap_rename: &|a, b| fs::rename(a, b),
         }
     }
 }
@@ -217,6 +221,16 @@ pub fn fetch_with(
             state.set_local(ph.rom_id, crate::launch::now())?;
             Ok(Fetched::Ready(p))
         }
+        Err(e) if started && installed_folder(row.layout, rom_path) => {
+            // The swap failed after step 4: the folder is the game now, only
+            // its `.blowcart-old` is left, for recovery to clean.
+            if let Err(e) = swap::remove_stamp(rom_path) {
+                eprintln!("warning: {e:#}");
+            }
+            write_manifest(rom_path, &manifest);
+            state.set_local(ph.rom_id, crate::launch::now())?;
+            Err(e)
+        }
         other => {
             if started {
                 state.set_remote(ph.rom_id)?;
@@ -224,6 +238,12 @@ pub fn fetch_with(
             other
         }
     }
+}
+
+/// A folder game whose folder is in place at `rom_path` (swap step 4 done).
+fn installed_folder(layout: Layout, rom_path: &Path) -> bool {
+    matches!(layout, Layout::M3uDir | Layout::Unpack)
+        && fs::symlink_metadata(rom_path).is_ok_and(|m| m.is_dir())
 }
 
 /// Called with the bytes about to be downloaded: frees space, then marks the
@@ -518,7 +538,10 @@ fn install_unpacked(
     // A swap this game left half done (we hold its lock).
     swap::recover(rom_path, stage)?;
     progress.stage("installing");
-    swap::install_dir(stage, rom_path, ph, &SwapEnv::default())?;
+    let swap_env = SwapEnv {
+        rename: job.env.swap_rename,
+    };
+    swap::install_dir(stage, rom_path, ph, &swap_env)?;
     write_manifest(rom_path, manifest_path);
     Ok(Fetched::Ready(rom_path.join(inner)))
 }
@@ -644,7 +667,10 @@ fn fetch_dir(
     progress.stage("installing");
     // The stamp travels with the folder, so a swap undone by recovery leaves
     // a stage the next download can resume from.
-    swap::install_dir(stage, rom_path, ph, &SwapEnv::default())?;
+    let swap_env = SwapEnv {
+        rename: job.env.swap_rename,
+    };
+    swap::install_dir(stage, rom_path, ph, &swap_env)?;
     if let Err(e) = swap::remove_stamp(rom_path) {
         eprintln!("warning: {e:#}");
     }

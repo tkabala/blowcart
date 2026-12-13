@@ -1539,3 +1539,50 @@ fn launch_fails_when_tmp_on_another_filesystem_is_full() {
     assert_eq!(status(&e), Status::Remote);
     assert_eq!(fs::read(&local).unwrap(), b"0123456789");
 }
+
+// ---- a swap that fails after the folder is in place ----
+
+#[test]
+fn dir_fetch_step_5_failure_leaves_game_local() {
+    let mut server = mockito::Server::new();
+    let files = two_discs();
+    mock_detail(&mut server, &files);
+    for f in &files {
+        mock_file(&mut server, f);
+    }
+    let mut e = psx_game(&files);
+    let rom = e.rom.clone();
+    let old = e.paths.system_dir("psx").join("Game.m3u.blowcart-old");
+    // Step 4 (`.blowcart-new` to the game's name) works; then `-old` is no
+    // longer a placeholder, so step 5 refuses to delete it.
+    let rename = move |a: &Path, b: &Path| {
+        fs::rename(a, b)?;
+        if b == rom {
+            fs::write(&old, b"not a placeholder any more")?;
+        }
+        Ok(())
+    };
+    let env = FetchEnv {
+        swap_rename: &rename,
+        ..FetchEnv::default()
+    };
+    let mut p = Fake::new();
+    let err = fetch_with(
+        &e.paths,
+        &mut e.state,
+        &client(&server),
+        &e.rom,
+        0,
+        &mut p,
+        &env,
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("not a placeholder"), "{err:#}");
+    assert!(e.rom.join("Game (Disc 2).bin").exists());
+    assert_eq!(status(&e), Status::Local);
+    let m = manifest::read(&e.state.manifest_path(7)).unwrap().unwrap();
+    assert_eq!(m.files.len(), 5);
+    assert!(!e.rom.join(".blowcart-stage").exists());
+    let old = e.paths.system_dir("psx").join("Game.m3u.blowcart-old");
+    assert_eq!(fs::read(&old).unwrap(), b"not a placeholder any more");
+}

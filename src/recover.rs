@@ -83,21 +83,30 @@ fn entries(dir: &Path) -> Vec<(String, fs::FileType)> {
 }
 
 /// `swap::recover` on every `<name>.blowcart-new`/`-old` in a system folder
-/// whose `<name>` is a placeholder game's path and whose lock is free.
+/// whose `<name>` is a placeholder game's path and whose lock is free, and
+/// on a `-old` beside a `local` game's installed folder (a swap that failed
+/// at its last step; `swap::recover` deletes it only if it is a placeholder).
 fn recover_swaps(paths: &EsdePaths, rows: &[GameRow], r: &mut Report) {
-    let suffixes = [
-        format!(".{}-new", crate::APP),
-        format!(".{}-old", crate::APP),
-    ];
+    let new_suffix = format!(".{}-new", crate::APP);
+    let old_suffix = format!(".{}-old", crate::APP);
     for sys in systems(rows) {
         let mut games = BTreeSet::new();
-        for (name, _) in entries(&paths.system_dir(sys)) {
-            let Some(base) = suffixes.iter().find_map(|s| name.strip_suffix(s.as_str())) else {
-                continue;
+        let dir = paths.system_dir(sys);
+        for (name, _) in entries(&dir) {
+            let (base, old) = match (
+                name.strip_suffix(new_suffix.as_str()),
+                name.strip_suffix(old_suffix.as_str()),
+            ) {
+                (Some(base), _) => (base, false),
+                (_, Some(base)) => (base, true),
+                _ => continue,
             };
-            let row = rows
-                .iter()
-                .find(|row| row.system == sys && row.rel_path == base && resumable(row));
+            let installed = |row: &GameRow| {
+                old && row.status == Status::Local && dir.join(&row.rel_path).is_dir()
+            };
+            let row = rows.iter().find(|row| {
+                row.system == sys && row.rel_path == base && (resumable(row) || installed(row))
+            });
             if let Some(row) = row {
                 games.insert(row.rom_id);
             }

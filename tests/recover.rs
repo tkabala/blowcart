@@ -447,3 +447,29 @@ fn settle_never_touches_linked() {
     assert_eq!(status(&e, 7), Status::LinkedLocal);
     assert!(dest.join("Game.bin").exists());
 }
+
+/// A crash (or failure) at swap step 5 leaves the placeholder `-old` beside
+/// the installed folder of a game that is already `local`.
+#[test]
+fn sweep_deletes_old_placeholder_beside_local_folder() {
+    let mut e = env();
+    let dest = folder_game(&mut e, Status::Local);
+    let old = e.paths.system_dir("psx").join("Game.m3u.blowcart-old");
+    placeholder::write(&old, &ph(7)).unwrap();
+    let r = recover::sweep(&e.paths, &e.state);
+    assert!(!old.exists());
+    assert_eq!(fs::read(dest.join("Game.bin")).unwrap(), b"bin");
+    assert_eq!(status(&e, 7), Status::Local);
+    assert_eq!(r.fixed.len(), 1, "{r:?}");
+}
+
+#[test]
+fn sweep_keeps_real_file_named_old_beside_local_folder() {
+    let mut e = env();
+    folder_game(&mut e, Status::Local);
+    let old = e.paths.system_dir("psx").join("Game.m3u.blowcart-old");
+    fs::write(&old, b"mine").unwrap();
+    let r = recover::sweep(&e.paths, &e.state);
+    assert_eq!(fs::read(&old).unwrap(), b"mine");
+    assert!(r.fixed.is_empty(), "{r:?}");
+}
