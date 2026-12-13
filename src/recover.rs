@@ -277,7 +277,14 @@ fn check_file(
     files: &mut dyn FnMut(u64) -> Result<Vec<RomFile>>,
 ) -> Result<()> {
     let checked = match row.layout {
-        Layout::File | Layout::Nested => fetch::verify(dest, row.size, row.sha1.as_deref()),
+        Layout::File | Layout::Nested => {
+            let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let sha1 = row
+                .sha1
+                .as_deref()
+                .filter(|_| !fetch::hashed_by_content(name));
+            fetch::verify(dest, row.size, sha1)
+        }
         Layout::Unpack => {
             let members = zip_members(row, files)?;
             let [only] = members.as_slice() else {
@@ -322,7 +329,12 @@ fn check_folder(
         Layout::M3uDir => {
             let list = files(row.rom_id).context("asking RomM for the game's files")?;
             list.into_iter()
-                .map(|f| (f.file_name, f.file_size_bytes, f.sha1_hash))
+                .map(|f| {
+                    let sha1 = f
+                        .sha1_hash
+                        .filter(|_| !fetch::hashed_by_content(&f.file_name));
+                    (f.file_name, f.file_size_bytes, sha1)
+                })
                 .collect()
         }
         Layout::Unpack => {

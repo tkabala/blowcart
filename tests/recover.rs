@@ -234,6 +234,19 @@ fn settle_file_needs_sha1() {
 }
 
 #[test]
+fn settle_zip_is_checked_by_size_not_sha1() {
+    let mut e = env();
+    // RomM's SHA-1 of a zip covers its contents, so it never matches the zip.
+    let dest = e.paths.system_dir("snes").join("A.zip");
+    fs::write(&dest, BODY).unwrap();
+    let mut r = row(7, "snes", "A.zip", Layout::File, Status::Downloading);
+    r.sha1 = Some(sha1_hex(b"the contents"));
+    e.state.upsert(&r).unwrap();
+    let got = recover::settle(&e.paths, &mut e.state, &r, &mut no_romm).unwrap();
+    assert_eq!(got, Some(Status::Local));
+}
+
+#[test]
 fn settle_file_ok() {
     let mut e = env();
     file_game(&mut e, BODY);

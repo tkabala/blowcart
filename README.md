@@ -18,7 +18,7 @@ blowcart lists every game from your RomM server in ES-DE without copying the lib
 
 ### How launching works
 
-`sync` adds a wrapper to the systems it manages in ES-DE's `custom_systems/es_systems.xml`, so each launch command starts with `blowcart launch`. Files that aren't blowcart placeholders pass straight through to the emulator. Downloads resume, are checked against RomM's size and SHA-1, and need free space for the game. If EmuDeck resets that file, `doctor` or the next `sync` puts the wrapper back. While ES-DE is running, `sync` defers its library changes but still repairs the wrapper, which takes effect after ES-DE restarts.
+`sync` adds a wrapper to the systems it manages in ES-DE's `custom_systems/es_systems.xml`, so each launch command starts with `blowcart launch`. Files that aren't blowcart placeholders pass straight through to the emulator. Downloads resume, are checked against RomM's size and SHA-1 (archives by size only, since RomM hashes their contents), and need free space for the game. If EmuDeck resets that file, `doctor` or the next `sync` puts the wrapper back. While ES-DE is running, `sync` defers its library changes but still repairs the wrapper, which takes effect after ES-DE restarts.
 
 The wrapper points at the blowcart binary that last ran `sync` or `doctor`. If you move or delete that binary, run `blowcart doctor` from the new location. The original file is kept as `custom_systems/es_systems.xml.blowcart.bak`.
 
@@ -26,8 +26,8 @@ The wrapper points at the blowcart binary that last ran `sync` or `doctor`. If y
 
 Sync looks at each game's file list (one extra RomM request, only for new or changed games) and picks how to put it in ES-DE:
 
-- **Multi-disc and multi-file games** become a folder named `Name.m3u/` with a `Name.m3u` playlist inside, which ES-DE launches as one game. Each file downloads by its own id, is checked against its SHA-1 and size, and the folder appears only when complete. The playlist lists the discs (`.cue`, `.gdi`, `.chd`, ...) in natural order, or is RomM's own `.m3u` if the game has one.
-- **Zips** the system can't read itself (its ES-DE extension list lacks `.zip`) are downloaded and unpacked. A single file inside becomes the game; several files become a folder.
+- **Multi-disc and multi-file games** become a folder named `Name.m3u/` with a `Name.m3u` playlist inside, which ES-DE launches as one game. Each file downloads by its own id, is checked against its size and SHA-1 (archives by size only), and the folder appears only when complete. The playlist lists the discs (`.cue`, `.gdi`, `.chd`, ...) in natural order, or is RomM's own `.m3u` if the game has one.
+- **Zips** the system can't read itself (its ES-DE extension list lacks `.zip`) are downloaded and unpacked. A single file inside becomes the game and is checked against RomM's SHA-1 after unpacking; several files become a folder.
 - **Skipped games**, with a reason in `sync` and `status`: the system doesn't list `.m3u` (so a multi-file game can't launch), the game has no recognisable launch file, a file name isn't safe to write (a path separator, `..`), a zip RomM has no file list for, or a 7z/rar archive the system doesn't accept. Nothing is guessed: a skipped game is simply not added.
 
 An interrupted download resumes where it stopped, and `doctor`, `sync` and `launch` clean up leftovers from a crash.

@@ -9,7 +9,7 @@ ENVF=.env.test
 
 # 1. Deterministic files (fixed-seed PRNG); only written if missing or wrong size.
 python3 -I - <<'PY'
-import os, random
+import os, random, zipfile
 files = [
     ("gb", "Tiny Game (World).gb", 64 * 1024, 1),
     ("snes", "Pokémon & Friends #1 (Japan).sfc", 1024 * 1024, 2),
@@ -36,7 +36,6 @@ for n in (1, 2):
     with open(os.path.join(game, base + ".cue"), "w", newline="\n") as f:
         f.write(f'FILE "{base}.bin" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n')
 
-import zipfile
 d = os.path.join("data", "library", "roms", "ps2")
 os.makedirs(d, exist_ok=True)
 zp = os.path.join(d, "Zipped (USA).zip")

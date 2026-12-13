@@ -268,6 +268,15 @@ fn checked(files: Vec<RomFile>) -> Result<Vec<RomFile>> {
     Ok(files)
 }
 
+/// Whether RomM's SHA-1 for a file with this name covers what is inside it
+/// rather than the file itself. Such archives are checked by size alone.
+pub(crate) fn hashed_by_content(name: &str) -> bool {
+    matches!(
+        layout::lower_ext(name).as_str(),
+        ".zip" | ".7z" | ".rar" | ".tar" | ".gz" | ".tgz" | ".bz2" | ".xz"
+    )
+}
+
 /// A game that is one file: downloaded to `part`, then moved onto the placeholder.
 fn fetch_file(
     job: &Job,
@@ -276,7 +285,13 @@ fn fetch_file(
     progress: &mut dyn Progress,
     begin: &mut Begin,
 ) -> Result<Fetched> {
-    if !download_verified(job, part, get, 0, job.ph.sha1.as_deref(), progress, begin)? {
+    let name = job
+        .rom_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    let sha1 = job.ph.sha1.as_deref().filter(|_| !hashed_by_content(name));
+    if !download_verified(job, part, get, 0, sha1, progress, begin)? {
         return Ok(Fetched::Cancelled);
     }
     let (ph, rom_path) = (job.ph, job.rom_path);
@@ -358,8 +373,9 @@ fn fetch_unpack(
         manifest_path,
         unpacked,
     } = *unpack;
-    // RomM's game hash of a zip covers its contents, not the zip: only the
-    // size is checked here; the zip's own CRCs check the members on unpack.
+    // RomM's hash of a zip covers its contents, not the zip: only the size is
+    // checked here; the zip's CRCs check the members on unpack, and a single
+    // member is checked against the game's SHA-1 below.
     if !download_verified(job, part, get, unpacked, None, progress, begin)? {
         return Ok(Fetched::Cancelled);
     }
@@ -376,6 +392,14 @@ fn fetch_unpack(
             return Err(e);
         }
     };
+    if let ([only], Some(want)) = (members.as_slice(), job.ph.sha1.as_deref()) {
+        let got = fsutil::sha1_file(&stage.join(only))?;
+        if !got.eq_ignore_ascii_case(want) {
+            let _ = fs::remove_file(part);
+            let _ = fs::remove_dir_all(stage);
+            bail!("sha1 mismatch in {only}: got {got}, expected {want}");
+        }
+    }
     let installed = install_unpacked(job, stage, &members, manifest_path, progress);
     let _ = fs::remove_dir_all(stage);
     match &installed {
@@ -533,7 +557,11 @@ fn fetch_dir(
                 return Ok(Fetched::Cancelled);
             }
             progress.stage("verifying");
-            match verify(&part, size, f.sha1_hash.as_deref()) {
+            let sha1 = f
+                .sha1_hash
+                .as_deref()
+                .filter(|_| !hashed_by_content(&f.file_name));
+            match verify(&part, size, sha1) {
                 Ok(()) => {
                     last_err = None;
                     break;

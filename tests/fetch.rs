@@ -908,7 +908,65 @@ fn unpack_game(server: &mut mockito::Server, name: &str, zip: Vec<u8>) -> (Env, 
     }];
     mock_detail(server, &files);
     let m = mock_file(server, &files[0]);
-    (setup_layout("ps2", name, Layout::Unpack, &files), m)
+    let mut e = setup_layout("ps2", name, Layout::Unpack, &files);
+    // RomM's hash of a zip is its contents' hash: the one member's.
+    let mut z = zip::ZipArchive::new(std::io::Cursor::new(files[0].body.clone())).unwrap();
+    if z.len() == 1 {
+        let mut body = Vec::new();
+        std::io::Read::read_to_end(&mut z.by_index(0).unwrap(), &mut body).unwrap();
+        set_game_sha1(&mut e, &sha1_hex(&body));
+    }
+    (e, m)
+}
+
+/// Rewrites game 7's placeholder and row to carry `sha1`.
+fn set_game_sha1(e: &mut Env, sha1: &str) {
+    let mut ph = placeholder::read(&e.rom).unwrap().unwrap();
+    ph.sha1 = Some(sha1.to_string());
+    placeholder::write(&e.rom, &ph).unwrap();
+    let mut row = e.state.by_rom_id(7).unwrap().unwrap();
+    row.sha1 = Some(sha1.to_string());
+    e.state.upsert(&row).unwrap();
+}
+
+#[test]
+fn unpack_single_member_must_match_game_sha1() {
+    let mut server = mockito::Server::new();
+    let (mut e, _m) = unpack_game(&mut server, "Game.iso", zip_of(&[("Game.iso", b"real")]));
+    set_game_sha1(&mut e, &sha1_hex(b"something else"));
+    let mut p = Fake::new();
+    let err = fetch(&e.paths, &mut e.state, &client(&server), &e.rom, 0, &mut p).unwrap_err();
+    assert!(format!("{err:#}").contains("sha1 mismatch"), "{err:#}");
+    assert!(placeholder::read(&e.rom).unwrap().is_some());
+    assert_eq!(tmp_leftovers(&e), Vec::<String>::new());
+    assert_eq!(
+        e.state.by_rom_id(7).unwrap().unwrap().status,
+        Status::Remote
+    );
+}
+
+#[test]
+fn file_zip_is_checked_by_size_not_game_sha1() {
+    let mut server = mockito::Server::new();
+    let zip = zip_of(&[("Game.nes", b"contents")]);
+    let files = vec![RF {
+        id: 9200,
+        name: "Game.zip",
+        body: zip.clone(),
+    }];
+    let m = server
+        .mock("GET", "/api/roms/7/content/Game.zip")
+        .match_query(mockito::Matcher::Any)
+        .with_status(200)
+        .with_body(&zip)
+        .create();
+    let mut e = setup_layout("nes", "Game.zip", Layout::File, &files);
+    set_game_sha1(&mut e, &sha1_hex(b"contents"));
+    let mut p = Fake::new();
+    let r = fetch(&e.paths, &mut e.state, &client(&server), &e.rom, 0, &mut p).unwrap();
+    assert!(matches!(r, Fetched::Ready(_)), "{r:?}");
+    assert_eq!(fs::read(&e.rom).unwrap(), zip);
+    m.assert();
 }
 
 #[test]
