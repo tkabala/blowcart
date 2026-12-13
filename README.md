@@ -4,7 +4,7 @@ Your whole [RomM](https://github.com/rommapp/romm) library in [ES-DE](https://es
 
 blowcart lists every game from your RomM server in ES-DE without copying the library to your device first. The first time you press Play, it downloads the game and then launches it.
 
-> **Status: early development.** Built and tested first on SteamOS with EmuDeck (ASUS ROG Ally). Today it can put your RomM library into ES-DE as placeholders and download a game when you launch it. Archives, multi-file games and a cache limit are next. Expect breaking changes.
+> **Status: early development.** Built and tested first on SteamOS with EmuDeck (ASUS ROG Ally). Today it can put your RomM library into ES-DE as placeholders, download a game when you launch it, handle multi-file games and zips, and free disk space by evicting games you haven't played for a while. Expect breaking changes.
 
 ## What works now
 
@@ -13,6 +13,7 @@ blowcart lists every game from your RomM server in ES-DE without copying the lib
 - `blowcart launch <rom> -- <emulator command>` is what ES-DE runs. A placeholder is downloaded first, with a progress window if zenity is available. Real files launch straight away.
 - `blowcart fetch <rom>` downloads one placeholder without launching it.
 - `blowcart doctor` checks the setup and re-adds the launch wrapper if it's missing.
+- `blowcart cache` lists downloaded games and manages the cache (see [Cache](#cache)).
 - `blowcart status` shows the games blowcart manages and any RomM platforms it can't map to an ES-DE system.
 
 ### How launching works
@@ -21,11 +22,43 @@ blowcart lists every game from your RomM server in ES-DE without copying the lib
 
 The wrapper points at the blowcart binary that last ran `sync` or `doctor`. If you move or delete that binary, run `blowcart doctor` from the new location. The original file is kept as `custom_systems/es_systems.xml.blowcart.bak`.
 
+### Multi-file games and zips
+
+Sync looks at each game's file list (one extra RomM request, only for new or changed games) and picks how to put it in ES-DE:
+
+- **Multi-disc and multi-file games** become a folder named `Name.m3u/` with a `Name.m3u` playlist inside, which ES-DE launches as one game. Each file downloads by its own id, is checked against its SHA-1 and size, and the folder appears only when complete. The playlist lists the discs (`.cue`, `.gdi`, `.chd`, ...) in natural order, or is RomM's own `.m3u` if the game has one.
+- **Zips** the system can't read itself (its ES-DE extension list lacks `.zip`) are downloaded and unpacked. A single file inside becomes the game; several files become a folder.
+- **Skipped games**, with a reason in `sync` and `status`: the system doesn't list `.m3u` (so a multi-file game can't launch), the game has no recognisable launch file, a file name isn't safe to write (a path separator, `..`), a zip RomM has no file list for, or a 7z/rar archive the system doesn't accept. Nothing is guessed: a skipped game is simply not added.
+
+An interrupted download resumes where it stopped, and `doctor`, `sync` and `launch` clean up leftovers from a crash.
+
+## Cache
+
+Downloaded games stay on disk until the free space on their system's folder would drop below `cache.min_free`. Then launching a game evicts the least recently played games first, turning them back into placeholders, until the new game fits. Sync never evicts.
+
+```toml
+# ~/.config/blowcart/config.toml
+[cache]
+min_free = "20 GiB"   # the default; units GiB, MiB, GB, MB
+```
+
+`min_free` only sets how far eviction frees space. A launch fails only when the game doesn't fit even after evicting everything it may.
+
+```sh
+blowcart cache              # free space, then each downloaded game: size, last played, flags
+blowcart cache pin <game>   # never evict this game
+blowcart cache unpin <game>
+blowcart cache evict <game> # turn one game back into a placeholder now
+blowcart cache trim         # evict least recently played games until min_free is free
+```
+
+`<game>` is a RomM id or the game's path. Eviction only touches games blowcart downloaded: files and folders you put in your ROM folders yourself, including your own `Name.m3u/` folders that sync linked, are never evicted or swept. Games that RomM no longer lists ("orphaned") are evicted only while ES-DE is not running.
+
 ## Roadmap
 
 1. **Library in ES-DE.** Done.
 2. **Play:** download on launch through a wrapper around ES-DE's launch commands, plus `fetch` and `doctor`.
-3. **Real games:** archives, multi-disc and multi-file games, and a cache with a size limit.
+3. **Real games:** multi-disc and multi-file games, zips and a cache with a size limit. Done.
 4. **UI:** a full-screen progress window you can use with a gamepad.
 5. **Saves and play time** synced through RomM.
 6. **Release:** `setup`/`uninstall`, a systemd timer, prebuilt binaries and docs.

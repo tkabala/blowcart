@@ -8,7 +8,7 @@ downloads can be tested without touching a real RomM library. Binds to
 
     dev/romm/seed.sh
 
-Idempotent. It generates three deterministic ROMs (fixed-seed PRNG) under
+Idempotent. It generates five deterministic games (fixed-seed PRNG) under
 `data/library/roms/`:
 
 | platform | file | size |
@@ -16,9 +16,11 @@ Idempotent. It generates three deterministic ROMs (fixed-seed PRNG) under
 | gb | `Tiny Game (World).gb` | 64 KiB |
 | snes | `Pokémon & Friends #1 (Japan).sfc` | 1 MiB |
 | psx | `Big Disc (Europe).chd` | 48 MiB |
+| psx | `Two Discs (USA)/` (two cue/bin pairs) | 2 x 16 KiB |
+| ps2 | `Zipped (USA).zip` (one `.iso`) | 256 KiB unpacked |
 
 then starts the containers, creates admin `blowcart-dev` / `blowcart-dev-password`,
-mints a read-only client token, scans, and writes `dev/romm/.env.test`
+mints a read-only client token, scans (waits for 5 games), and writes `dev/romm/.env.test`
 (`BLOWCART_TEST_ROMM_URL`, `BLOWCART_TEST_ROMM_TOKEN`, and
 `BLOWCART_TEST_{GB,SNES,PSX}_SHA1`). Rom ids are not recorded; list
 `/api/roms` or `/api/platforms` to find them. A second run does nothing.

@@ -276,7 +276,7 @@ fn fetch_file(
     progress: &mut dyn Progress,
     begin: &mut Begin,
 ) -> Result<Fetched> {
-    if !download_verified(job, part, get, 0, progress, begin)? {
+    if !download_verified(job, part, get, 0, job.ph.sha1.as_deref(), progress, begin)? {
         return Ok(Fetched::Cancelled);
     }
     let (ph, rom_path) = (job.ph, job.rom_path);
@@ -290,7 +290,7 @@ fn fetch_file(
 }
 
 /// Downloads the placeholder's one file into `part` (resuming it) and checks
-/// it against the placeholder's size and SHA-1, retrying once. False when
+/// it against the placeholder's size and `sha1`, retrying once. False when
 /// the user cancelled. `extra` is further space the game needs once the
 /// download is done.
 fn download_verified(
@@ -298,6 +298,7 @@ fn download_verified(
     part: &Path,
     get: &Get,
     extra: u64,
+    sha1: Option<&str>,
     progress: &mut dyn Progress,
     begin: &mut Begin,
 ) -> Result<bool> {
@@ -315,7 +316,7 @@ fn download_verified(
             return Ok(false);
         }
         progress.stage("verifying");
-        match verify(part, ph.size, ph.sha1.as_deref()) {
+        match verify(part, ph.size, sha1) {
             Ok(()) => {
                 last_err = None;
                 break;
@@ -357,7 +358,9 @@ fn fetch_unpack(
         manifest_path,
         unpacked,
     } = *unpack;
-    if !download_verified(job, part, get, unpacked, progress, begin)? {
+    // RomM's game hash of a zip covers its contents, not the zip: only the
+    // size is checked here; the zip's own CRCs check the members on unpack.
+    if !download_verified(job, part, get, unpacked, None, progress, begin)? {
         return Ok(Fetched::Cancelled);
     }
     progress.stage("unpacking");

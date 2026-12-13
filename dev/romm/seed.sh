@@ -23,6 +23,29 @@ for slug, name, size, seed in files:
         continue
     with open(p, "wb") as f:
         f.write(random.Random(seed).randbytes(size))
+
+# A two-disc psx game (a folder of cue/bin pairs) and a zipped ps2 iso (ps2
+# does not list .zip, so blowcart unpacks it). Small, deterministic.
+game = os.path.join("data", "library", "roms", "psx", "Two Discs (USA)")
+os.makedirs(game, exist_ok=True)
+for n in (1, 2):
+    base = f"Two Discs (USA) (Disc {n})"
+    data = random.Random(10 + n).randbytes(16 * 1024)
+    with open(os.path.join(game, base + ".bin"), "wb") as f:
+        f.write(data)
+    with open(os.path.join(game, base + ".cue"), "w", newline="\n") as f:
+        f.write(f'FILE "{base}.bin" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n')
+
+import zipfile
+d = os.path.join("data", "library", "roms", "ps2")
+os.makedirs(d, exist_ok=True)
+zp = os.path.join(d, "Zipped (USA).zip")
+iso = random.Random(20).randbytes(256 * 1024)
+if not (os.path.exists(zp) and zipfile.is_zipfile(zp)):
+    info = zipfile.ZipInfo("Zipped (USA).iso", date_time=(2020, 1, 1, 0, 0, 0))
+    info.compress_type = zipfile.ZIP_DEFLATED
+    with zipfile.ZipFile(zp, "w") as z:
+        z.writestr(info, iso)
 PY
 mkdir -p data/assets data/resources data/config data/mysql
 # RomM's container user must be able to read the library (and write assets etc.).
@@ -42,7 +65,7 @@ total() { curl -fsS -H "Authorization: Bearer $1" "$URL/api/roms?limit=1" | jget
 # Already seeded and token still valid? Then nothing to do.
 if [ -f "$ENVF" ]; then
   T=$(sed -n 's/^BLOWCART_TEST_ROMM_TOKEN=//p' "$ENVF")
-  if [ -n "$T" ] && [ "$(total "$T" 2>/dev/null || echo 0)" = 3 ]; then
+  if [ -n "$T" ] && [ "$(total "$T" 2>/dev/null || echo 0)" = 5 ]; then
     echo "already seeded; nothing to change"; exit 0
   fi
 fi
@@ -68,11 +91,11 @@ RAW=$(curl -fsS -X POST "$URL/api/client-tokens" -H "Authorization: Bearer $SESS
   -d '{"name":"blowcart-test","scopes":["roms.read","platforms.read","assets.read"]}' \
   | jget "['raw_token']")
 
-# 5. Scan and wait for 3 roms.
+# 5. Scan and wait for 5 roms.
 curl -fsS -X POST "$URL/api/tasks/scan" -H "Authorization: Bearer $SESSION" \
   -H 'Content-Type: application/json' -d '{"type":"quick"}' >/dev/null
 for i in $(seq 1 60); do
-  [ "$(total "$RAW" 2>/dev/null || echo 0)" = 3 ] && break
+  [ "$(total "$RAW" 2>/dev/null || echo 0)" = 5 ] && break
   [ "$i" = 60 ] && { echo "scan timed out (120s)" >&2; exit 1; }
   sleep 2
 done
