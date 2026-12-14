@@ -205,8 +205,8 @@ egui running full screen through eframe, with gilrs for gamepad input and the ke
 1. **M1: library in ES-DE.** `config`, `romm` (auth, platforms, ROMs), `state`, `placeholder`, `esde` (paths, mapping, gamelist merge, media), and `sync`.
 2. **M2: play.** The wrapper in `custom_systems`, `launch` with an interim zenity progress window (stderr when there is no display or zenity; egui replaces it in M4), `fetch` for single files, and `doctor`.
 3. **M3: real games.** Archives (zip), multi-disc and multi-file games, and the `cache` module. Design: [2026-12-09-m3-real-games-design.md](2026-12-09-m3-real-games-design.md).
-4. **M4: UI.** The egui progress, error and conflict screens with gamepad support.
-5. **M5: saves and play time.** RetroArch Cloud Sync setup, standalone emulator saves, play sessions.
+4. **M4: UI.** The egui progress and error screens with gamepad support. Design: [2026-12-14-m4-ui-design.md](2026-12-14-m4-ui-design.md).
+5. **M5: saves and play time.** RetroArch Cloud Sync setup, standalone emulator saves, play sessions, and the conflict screen (moved from M4).
 6. **M6: release.** `setup` and `uninstall`, systemd units, CI and releases, README and docs.
 
 Each milestone produces a usable, testable state on the author's Ally.
