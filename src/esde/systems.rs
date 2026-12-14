@@ -384,6 +384,24 @@ pub fn parse_extensions(xml: &str) -> Result<HashMap<String, Exts>> {
     Ok(out)
 }
 
+/// The `<fullname>` of the system named `system`, if `xml` has a non-empty one.
+pub fn fullname(xml: &str, system: &str) -> Option<String> {
+    let (_, kids) = system_list(xml).ok()?;
+    for k in kids.iter().filter(|k| k.name.as_deref() == Some("system")) {
+        let inner = &xml[k.inner.clone()];
+        let children = nodes(inner).ok()?;
+        if system_name(inner, &children).ok()?.as_deref() != Some(system) {
+            continue;
+        }
+        let full = children
+            .iter()
+            .find(|c| c.name.as_deref() == Some("fullname"))?;
+        let text = unescape(inner[full.inner.clone()].trim()).ok()?;
+        return (!text.is_empty()).then(|| text.into_owned());
+    }
+    None
+}
+
 /// Extension lists of `systems`: from the custom file, and from ES-DE's own
 /// file for requested systems the custom file lacks. Systems found nowhere are
 /// absent. The error is why ES-DE's file couldn't be used when it was needed.
