@@ -56,7 +56,13 @@ blowcart cache trim         # on each drive, evict least recently played games u
 
 ## Saves and play time
 
-RetroArch saves sync through RetroArch's own Cloud Sync, which talks to RomM over WebDAV. blowcart only switches it on:
+**Experimental: not recommended yet.** RetroArch's own Cloud Sync can talk to RomM over WebDAV, and blowcart can switch it on. Tested with RetroArch 1.22.2 on a ROG Ally, it has three problems that can lose progress:
+
+- It syncs only when a game starts, never when it closes. A save made on this device reaches RomM only the next time a RetroArch game starts here.
+- A save it downloads arrives after the game has already started without one. When you quit, the game writes its empty save over the download, and the next start uploads that empty save to RomM.
+- Deleting a save locally deletes it in RomM too, even with `cloud_sync_destructive` off.
+
+A later version of blowcart will sync saves itself, before the emulator starts and after it exits. Until then, leave Cloud Sync off unless you accept these risks. The commands:
 
 ```sh
 blowcart retroarch enable --username <your RomM username>   # asks for the password
@@ -67,7 +73,7 @@ Add `--password-stdin` to read the password from one line of stdin instead of as
 
 RomM's WebDAV only accepts a RomM username and password, not the pairing token, so **the password is stored in plain text in `retroarch.cfg`**. Use an account you are comfortable with that on.
 
-**Standalone emulators (PCSX2, DuckStation, Dolphin, Ryujinx and so on) don't sync saves yet.** Only RetroArch games do.
+**Standalone emulators (PCSX2, DuckStation, Dolphin, Ryujinx and so on) don't sync saves yet.**
 
 Every game you launch through blowcart, with any emulator, is reported to RomM as a play session (start, end and length) from this device. Sessions shorter than 10 seconds are dropped; change that with:
 
@@ -85,7 +91,7 @@ The send never delays ES-DE: it gives up after 5 seconds, and the session stays 
 2. **Play:** download on launch through a wrapper around ES-DE's launch commands, plus `fetch` and `doctor`.
 3. **Real games:** multi-disc and multi-file games, zips and a cache with a size limit. Done.
 4. **UI:** a full-screen progress window you can use with a gamepad.
-5. **Saves and play time** through RomM: RetroArch Cloud Sync and play sessions. Standalone emulator saves come later.
+5. **Play time** reported to RomM for every game, plus an experimental switch for RetroArch Cloud Sync. Save sync done by blowcart itself (RetroArch and standalone emulators) comes later.
 6. **Release:** `setup`/`uninstall`, a systemd timer, prebuilt binaries and docs.
 
 Design: [docs/superpowers/specs/2026-12-05-blowcart-design.md](docs/superpowers/specs/2026-12-05-blowcart-design.md).

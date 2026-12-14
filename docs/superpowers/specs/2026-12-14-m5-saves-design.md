@@ -87,6 +87,9 @@ Findings go into this spec before the tasks that use them are built.
   - An `end_time` ahead of the server's clock is `error`, with the detail `"end_time is too far in the future"`. It succeeds on a later retry, once the server's clock has caught up.
 - **Moved to Task 6** (device verification with the user in Game Mode): checking that saves land under the right game (single-file and `Chrono Cross.m3u`), that a save comes back down, and what RetroArch does on a conflict. None of these change the code.
 
+### 5.2 Device verification outcome (2026-12-14)
+See [verification-m5.md](verification-m5.md). Play time passes everywhere. RetroArch Cloud Sync (1.22.2) fails for moving between devices: it syncs only on content load; a downloaded save arrives after the core has loaded empty SRAM and is then overwritten; and a local delete propagates to RomM. Decision (user, 2026-12-14): keep the `retroarch` commands but call `enable` experimental and not recommended. Save sync done by blowcart itself, for RetroArch and standalone emulators (most 3D-era systems on the Ally use standalone emulators), goes to a later milestone.
+
 ## 6. Parent spec changes
 - §3.2: RomM 5.5.2. The WebDAV endpoint is `/api/sync/retroarch/`. Play sessions are sent through `POST /api/play-sessions`.
 - §5.2 steps 4, 6 and 7: saves are handled by RetroArch Cloud Sync for RetroArch games. The wrapper only records and sends play sessions.
