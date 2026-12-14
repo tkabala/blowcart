@@ -413,7 +413,7 @@ fn fast_path_on_m2_database() {
         .unwrap()
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(v, 2);
+    assert_eq!(v, blowcart::state::SCHEMA_VERSION);
 }
 
 #[test]

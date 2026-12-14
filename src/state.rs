@@ -94,6 +94,16 @@ pub struct GameRow {
     pub local_since: Option<i64>,
 }
 
+/// A finished play session waiting to be sent to RomM.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingSession {
+    pub id: i64,
+    pub rom_id: u64,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub last_error: Option<String>,
+}
+
 pub struct State {
     conn: Connection,
     dir: PathBuf,
@@ -115,6 +125,13 @@ const MIGRATIONS: &[&str] = &[
      )",
     "ALTER TABLE games ADD COLUMN layout TEXT NOT NULL DEFAULT 'file';
      ALTER TABLE games ADD COLUMN local_since INTEGER;",
+    "CREATE TABLE play_sessions (
+         id INTEGER PRIMARY KEY AUTOINCREMENT,
+         rom_id INTEGER NOT NULL,
+         start_ms INTEGER NOT NULL,
+         end_ms INTEGER NOT NULL,
+         last_error TEXT
+     )",
 ];
 
 pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;
@@ -292,6 +309,49 @@ impl State {
         self.conn.execute(
             "UPDATE games SET rom_id = ?2 WHERE rom_id = ?1",
             params![old as i64, new as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Queues a finished play session. It has no foreign key to `games`: a
+    /// session outlives the game's row.
+    pub fn queue_session(&mut self, rom_id: u64, start_ms: i64, end_ms: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO play_sessions (rom_id, start_ms, end_ms) VALUES (?1, ?2, ?3)",
+            params![rom_id as i64, start_ms, end_ms],
+        )?;
+        Ok(())
+    }
+
+    /// Queued sessions, oldest first.
+    pub fn pending_sessions(&self) -> Result<Vec<PendingSession>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, rom_id, start_ms, end_ms, last_error FROM play_sessions ORDER BY id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(PendingSession {
+                id: r.get(0)?,
+                rom_id: r.get::<_, i64>(1)? as u64,
+                start_ms: r.get(2)?,
+                end_ms: r.get(3)?,
+                last_error: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Deletes a session RomM has accepted.
+    pub fn session_sent(&mut self, id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM play_sessions WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// Keeps a session queued and records why sending it failed.
+    pub fn session_failed(&mut self, id: i64, error: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE play_sessions SET last_error = ?2 WHERE id = ?1",
+            params![id, error],
         )?;
         Ok(())
     }
@@ -548,7 +608,62 @@ mod tests {
         assert_eq!(r.layout, Layout::File);
         assert_eq!(r.local_since, None);
         drop(st);
+        assert_eq!(version(&path), SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn queue_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = State::open(&dir.path().join("state.db")).unwrap();
+        st.queue_session(7, 1_000, 61_000).unwrap();
+        st.queue_session(8, 2_000, 92_000).unwrap();
+        let p = st.pending_sessions().unwrap();
+        assert_eq!(p.len(), 2);
+        assert!(p[0].id < p[1].id);
+        assert_eq!(
+            (p[0].rom_id, p[0].start_ms, p[0].end_ms, &p[0].last_error),
+            (7, 1_000, 61_000, &None)
+        );
+        assert_eq!(
+            (p[1].rom_id, p[1].start_ms, p[1].end_ms),
+            (8, 2_000, 92_000)
+        );
+        assert_eq!(p[1].last_error, None);
+    }
+
+    #[test]
+    fn sent_removes_failed_keeps() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = State::open(&dir.path().join("state.db")).unwrap();
+        st.queue_session(1, 0, 10_000).unwrap();
+        st.queue_session(2, 0, 20_000).unwrap();
+        let p = st.pending_sessions().unwrap();
+        let (a, b) = (p[0].id, p[1].id);
+        st.session_sent(a).unwrap();
+        st.session_failed(b, "rom not found").unwrap();
+        let p = st.pending_sessions().unwrap();
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].id, b);
+        assert_eq!(p[0].last_error.as_deref(), Some("rom not found"));
+    }
+
+    #[test]
+    fn migrates_m4_db_to_v3() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        m1_db(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(MIGRATIONS[1]).unwrap();
+            conn.execute_batch("PRAGMA user_version = 2").unwrap();
+        }
         assert_eq!(version(&path), 2);
+        let mut st = State::open(&path).unwrap();
+        assert_eq!(SCHEMA_VERSION, 3);
+        assert_eq!(st.by_rom_id(1).unwrap(), Some(row(1, "A.sfc")));
+        st.queue_session(1, 0, 1).unwrap();
+        drop(st);
+        assert_eq!(version(&path), 3);
     }
 
     #[test]
