@@ -12,6 +12,7 @@ use crate::APP;
 use crate::cache;
 use crate::config::{self, BaseUrl, Config, EsdeOverrides, RommConfig, SyncConfig, gib};
 use crate::esde::{mapping, paths, running, systems};
+use crate::play;
 use crate::romm::{Platform, Romm};
 use crate::state::{GameRow, State, Status};
 use crate::sync::{self, Action, RealFs, SkipReason, Summary};
@@ -223,6 +224,29 @@ fn free_space(path: &std::path::Path) -> u64 {
 }
 
 fn sync_cmd(dry_run: bool, allow_mass_removal: bool) -> Result<i32> {
+    let code = sync_library(dry_run, allow_mass_removal);
+    // Sending play sessions doesn't touch ES-DE, so it runs even when the
+    // library sync was deferred. A failure here is only a warning.
+    if !dry_run && let Err(e) = send_sessions() {
+        eprintln!("warning: play sessions not sent: {e:#}");
+    }
+    code
+}
+
+/// Sends the queued play sessions to RomM and says how many went.
+fn send_sessions() -> Result<()> {
+    let (mut cfg, romm) = connect()?;
+    let mut state = State::open(&state_path())?;
+    if state.pending_sessions()?.is_empty() {
+        return Ok(());
+    }
+    let device = play::device_id(&mut cfg, &config_path(), &romm)?;
+    let r = play::send_pending(&mut state, &romm, Some(&device))?;
+    println!("play sessions sent: {}, rejected: {}", r.sent, r.failed);
+    Ok(())
+}
+
+fn sync_library(dry_run: bool, allow_mass_removal: bool) -> Result<i32> {
     let (cfg, romm) = connect()?;
     let esde_up = !dry_run && esde_is_running();
     if esde_up {
@@ -459,6 +483,16 @@ fn status() -> Result<()> {
             status.as_str(),
             counts.get(&status).copied().unwrap_or(0)
         );
+    }
+    let waiting = match state_path().exists() {
+        true => State::open(&state_path())?.pending_sessions()?,
+        false => Vec::new(),
+    };
+    println!("play sessions waiting: {}", waiting.len());
+    for s in &waiting {
+        if let Some(e) = &s.last_error {
+            println!("  {}: {e}", s.rom_id);
+        }
     }
     match connect().and_then(|(cfg, romm)| Ok(map_platforms(&cfg, romm.platforms()?).1)) {
         Ok(unmapped) => {

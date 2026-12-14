@@ -1,7 +1,7 @@
 //! Play sessions: sending the queued ones to RomM.
 
 use std::path::Path;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 
@@ -44,6 +44,31 @@ pub fn device_id(cfg: &mut Config, cfg_path: &Path, romm: &Romm) -> Result<Strin
     cfg.romm.device_id = Some(id.clone());
     config::save(cfg_path, cfg)?;
     Ok(id)
+}
+
+fn unix_ms(t: SystemTime) -> i64 {
+    match t.duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_millis() as i64,
+        Err(e) => -(e.duration().as_millis() as i64),
+    }
+}
+
+/// Queues a finished play session unless it ran shorter than `min`. An end
+/// before the start (the clock moved back) counts as no time at all.
+/// Returns whether the session was queued.
+pub fn record(
+    state: &mut State,
+    rom_id: u64,
+    start: SystemTime,
+    end: SystemTime,
+    min: Duration,
+) -> Result<bool> {
+    let played = end.duration_since(start).unwrap_or(Duration::ZERO);
+    if played.is_zero() || played < min {
+        return Ok(false);
+    }
+    state.queue_session(rom_id, unix_ms(start), unix_ms(end))?;
+    Ok(true)
 }
 
 fn entry(s: &PendingSession) -> SessionEntry {
@@ -103,6 +128,25 @@ mod tests {
                 .unwrap();
         }
         (dir, st)
+    }
+
+    #[test]
+    fn record_skips_short_and_backwards_sessions() {
+        let (_d, mut st) = state_with(0);
+        let t0 = UNIX_EPOCH + Duration::from_secs(1_000);
+        let min = Duration::from_secs(10);
+        let at = |s| t0 + Duration::from_secs(s);
+        assert!(!record(&mut st, 7, t0, at(9), min).unwrap());
+        assert!(st.pending_sessions().unwrap().is_empty());
+        assert!(!record(&mut st, 7, at(20), t0, min).unwrap());
+        assert!(!record(&mut st, 7, t0, t0, Duration::ZERO).unwrap());
+        assert!(st.pending_sessions().unwrap().is_empty());
+        assert!(record(&mut st, 7, t0, at(10), min).unwrap());
+        let q = st.pending_sessions().unwrap();
+        assert_eq!(
+            (q[0].rom_id, q[0].start_ms, q[0].end_ms),
+            (7, 1_000_000, 1_010_000)
+        );
     }
 
     #[test]

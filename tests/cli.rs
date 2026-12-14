@@ -845,3 +845,45 @@ fn trim_skips_folder_with_user_files() {
     assert!(dir.join("Game (Disc 1).chd").exists());
     assert!(dir.join("Game (Disc 1).sbi").exists());
 }
+
+#[test]
+fn status_shows_waiting_sessions() {
+    let e = env(Some(""));
+    let mut st = state_of(&e);
+    st.queue_session(7, 0, 60_000).unwrap();
+    st.queue_session(8, 0, 60_000).unwrap();
+    let bad = st.pending_sessions().unwrap()[1].id;
+    st.session_failed(bad, "rom not found").unwrap();
+    let o = cmd(&e).arg("status").output().unwrap();
+    assert!(o.status.success(), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("play sessions waiting: 2"), "{out}");
+    assert!(
+        out.lines()
+            .any(|l| l.contains("rom not found") && l.contains('8')),
+        "{out}"
+    );
+}
+
+#[test]
+fn sync_sends_queue() {
+    let mut e = synced();
+    let m = e
+        .server
+        .mock("POST", "/api/play-sessions")
+        .with_body(r#"{"results":[{"index":0,"status":"created","id":1,"detail":null}],"created_count":1,"skipped_count":0}"#)
+        .expect(1)
+        .create();
+    let dir = e.home.path().join("cfg/blowcart/config.toml");
+    let cfg = fs::read_to_string(&dir).unwrap();
+    fs::write(
+        &dir,
+        cfg.replacen("[romm]\n", "[romm]\ndevice_id = \"dev-1\"\n", 1),
+    )
+    .unwrap();
+    state_of(&e).queue_session(7, 0, 60_000).unwrap();
+    let o = cmd(&e).arg("sync").output().unwrap();
+    assert!(o.status.success(), "{}", stderr(&o));
+    m.assert();
+    assert!(state_of(&e).pending_sessions().unwrap().is_empty());
+}

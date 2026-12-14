@@ -20,6 +20,7 @@ use crate::esde::paths::{self, EsdePaths};
 use crate::fetch::{self, Fetched};
 use crate::fsutil;
 use crate::placeholder::{self, Placeholder};
+use crate::play;
 use crate::progress::{self, Progress, StderrProgress};
 use crate::recover;
 use crate::state::{GameRow, State, Status};
@@ -184,12 +185,40 @@ fn lookup(rom: &Path) -> Option<GameRow> {
     row_for_path(&state, &paths, rom)
 }
 
-/// Records a play after the command ran. Best effort, and never waits long.
-fn record_last_played(rom_id: u64) {
-    if let Ok(mut state) = State::open(&state_path()) {
-        let _ = state.set_busy_timeout(Duration::from_millis(500));
-        let _ = state.set_last_played(rom_id, now());
+/// Longest any one RomM request may take after the game has ended.
+const SEND_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn warn(e: &anyhow::Error) {
+    eprintln!("{}: warning: {e:#}", crate::APP);
+}
+
+/// Runs the command, then records the play: `last_played`, a queued play
+/// session, and an attempt to send the queue. Returns the command's exit
+/// code whatever happens afterwards; problems are warnings.
+fn play(rom_id: u64, cmd: &[OsString]) -> i32 {
+    let start = SystemTime::now();
+    let code = spawn_wait(cmd);
+    let end = SystemTime::now();
+    if let Err(e) = after_play(rom_id, start, end) {
+        warn(&e);
     }
+    code
+}
+
+fn after_play(rom_id: u64, start: SystemTime, end: SystemTime) -> Result<()> {
+    let mut state = State::open(&state_path())?;
+    state.set_busy_timeout(Duration::from_millis(500))?;
+    let _ = state.set_last_played(rom_id, now());
+    let (mut cfg, romm) = connect()?;
+    let min = Duration::from_secs(cfg.play.min_session_secs);
+    play::record(&mut state, rom_id, start, end, min)?;
+    if state.pending_sessions()?.is_empty() {
+        return Ok(());
+    }
+    let romm = romm.with_api_timeout(SEND_TIMEOUT)?;
+    let device = play::device_id(&mut cfg, &config_path(), &romm)?;
+    play::send_pending(&mut state, &romm, Some(&device))?;
+    Ok(())
 }
 
 /// Runs the command to completion and returns its exit code.
@@ -233,11 +262,7 @@ pub fn run(rom: &Path, cmd: &[OsString]) -> i32 {
     let ph = match placeholder::read(rom) {
         Ok(None) => {
             return match fast_path_lookup(rom) {
-                Some(row) => {
-                    let code = spawn_wait(cmd);
-                    record_last_played(row.rom_id);
-                    code
-                }
+                Some(row) => play(row.rom_id, cmd),
                 None => exec(cmd),
             };
         }
@@ -250,9 +275,7 @@ pub fn run(rom: &Path, cmd: &[OsString]) -> i32 {
             let ours = |s| matches!(s, Status::Local | Status::Downloading);
             return match (lookup(rom), inner) {
                 (Some(row), Some(inner)) if ours(row.status) && inner.is_file() => {
-                    let code = spawn_wait(&substitute(cmd, rom, &inner));
-                    record_last_played(row.rom_id);
-                    code
+                    play(row.rom_id, &substitute(cmd, rom, &inner))
                 }
                 _ => exec(cmd),
             };
@@ -288,7 +311,7 @@ pub fn run(rom: &Path, cmd: &[OsString]) -> i32 {
     } else {
         ui::UiOutcome::NoWindow
     };
-    let (mut state, rom_id, ready) = match outcome {
+    let (state, rom_id, ready) = match outcome {
         ui::UiOutcome::Ready(v) => v,
         ui::UiOutcome::Cancelled | ui::UiOutcome::Back => return 1,
         // The window showed any error itself; with no window, stderr does.
@@ -305,13 +328,14 @@ pub fn run(rom: &Path, cmd: &[OsString]) -> i32 {
         }
     };
 
-    let code = if ready == rom {
-        spawn_wait(cmd)
+    // The download's connection to the database is done with; `play` opens
+    // its own so the wait doesn't hold it.
+    drop(state);
+    if ready == rom {
+        play(rom_id, cmd)
     } else {
-        spawn_wait(&substitute(cmd, rom, &ready))
-    };
-    let _ = state.set_last_played(rom_id, now());
-    code
+        play(rom_id, &substitute(cmd, rom, &ready))
+    }
 }
 
 /// Downloads the placeholder at `rom`. `Ok(None)` means the user cancelled.

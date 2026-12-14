@@ -29,11 +29,14 @@ impl Env {
         self.h().join("data/blowcart/state.db")
     }
     fn config(&self, url: &str) {
+        self.config_with(url, "device_id = \"dev-1\"\n", "");
+    }
+    fn config_with(&self, url: &str, romm_extra: &str, rest: &str) {
         let dir = self.h().join("cfg/blowcart");
         fs::create_dir_all(&dir).unwrap();
         fs::write(
             dir.join("config.toml"),
-            format!("[romm]\nurl = \"{url}\"\n"),
+            format!("[romm]\nurl = \"{url}\"\n{romm_extra}{rest}"),
         )
         .unwrap();
         fs::write(dir.join("token"), "t0k\n").unwrap();
@@ -821,4 +824,136 @@ fn doctor_has_no_zenity_check() {
         String::from_utf8_lossy(&o.stderr)
     );
     assert!(!all.contains("zenity"), "{all}");
+}
+
+fn queue(e: &Env) -> Vec<blowcart::state::PendingSession> {
+    State::open(&e.state_path())
+        .unwrap()
+        .pending_sessions()
+        .unwrap()
+}
+
+const SESSION_REPLY: &str = r#"{"results":[{"index":0,"status":"created","id":1,"detail":null}],"created_count":1,"skipped_count":0}"#;
+
+#[test]
+fn downloaded_game_reports_session() {
+    let e = Env::new();
+    let mut server = mockito::Server::new();
+    let m = server
+        .mock("POST", "/api/play-sessions")
+        .match_body(mockito::Matcher::PartialJsonString(
+            r#"{"device_id":"dev-1","sessions":[{"rom_id":7}]}"#.into(),
+        ))
+        .with_body(include_str!("fixtures/romm/play_sessions.json"))
+        .expect(1)
+        .create();
+    e.config_with(
+        &server.url(),
+        "device_id = \"dev-1\"\n",
+        "[play]\nmin_session_secs = 0\n",
+    );
+    fs::write(e.rom(), BODY).unwrap();
+    e.row(Status::Local);
+    // A session needs some length even with a zero minimum.
+    let o = e
+        .cmd()
+        .arg("launch")
+        .arg(e.rom())
+        .args(["--", "sleep", "0.05"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    m.assert();
+    assert!(queue(&e).is_empty());
+}
+
+#[test]
+fn first_launch_registers_device_once() {
+    let e = Env::new();
+    let mut server = mockito::Server::new();
+    let reg = server
+        .mock("POST", "/api/devices")
+        .with_body(r#"{"device_id":"dev-new","name":"x"}"#)
+        .expect(1)
+        .create();
+    let m = server
+        .mock("POST", "/api/play-sessions")
+        .match_body(mockito::Matcher::PartialJsonString(
+            r#"{"device_id":"dev-new"}"#.into(),
+        ))
+        .with_body(SESSION_REPLY)
+        .expect(1)
+        .create();
+    e.config_with(&server.url(), "", "[play]\nmin_session_secs = 0\n");
+    fs::write(e.rom(), BODY).unwrap();
+    e.row(Status::Local);
+    let o = e
+        .cmd()
+        .arg("launch")
+        .arg(e.rom())
+        .args(["--", "sleep", "0.05"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    reg.assert();
+    m.assert();
+    let cfg = fs::read_to_string(e.h().join("cfg/blowcart/config.toml")).unwrap();
+    assert!(cfg.contains("dev-new"), "{cfg}");
+}
+
+#[test]
+fn session_queued_when_romm_down() {
+    let e = Env::new();
+    e.config_with(
+        "http://127.0.0.1:1",
+        "device_id = \"dev-1\"\n",
+        "[play]\nmin_session_secs = 0\n",
+    );
+    fs::write(e.rom(), BODY).unwrap();
+    e.row(Status::Local);
+    let t = std::time::Instant::now();
+    let o = e
+        .cmd()
+        .arg("launch")
+        .arg(e.rom())
+        .args(["--", "sh", "-c", "sleep 0.05; exit 3"])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(3));
+    assert!(t.elapsed() < std::time::Duration::from_secs(10));
+    assert_eq!(queue(&e).len(), 1);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("warning"));
+}
+
+#[test]
+fn users_own_rom_not_recorded() {
+    let e = Env::new();
+    let mut server = mockito::Server::new();
+    let m = server.mock("POST", "/api/play-sessions").expect(0).create();
+    e.config_with(
+        &server.url(),
+        "device_id = \"dev-1\"\n",
+        "[play]\nmin_session_secs = 0\n",
+    );
+    fs::write(e.rom(), b"real").unwrap();
+    let o = e
+        .cmd()
+        .arg("launch")
+        .arg(e.rom())
+        .args(["--", "true"])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0));
+    m.assert();
+    assert!(!e.state_path().exists() || queue(&e).is_empty());
 }
