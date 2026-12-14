@@ -276,7 +276,14 @@ pub fn run(rom: &Path, cmd: &[OsString]) -> i32 {
                 cover: None,
             });
         let (rom, ph) = (rom.to_path_buf(), ph.clone());
-        let job: ui::Job<_> = Arc::new(move |p: &mut dyn Progress| prepare(&rom, &ph, p));
+        let job: ui::Job<_> = Arc::new(move |p: &mut dyn Progress| {
+            let r = prepare(&rom, &ph, p);
+            // The window shows the error, but ES-DE's log should have it too.
+            if let Err(e) = &r {
+                eprintln!("{}: error: {e:#}", crate::APP);
+            }
+            r
+        });
         ui::run(info, job)
     } else {
         ui::UiOutcome::NoWindow

@@ -18,6 +18,8 @@ struct Fake {
     cancel: bool,
     /// Cancel on the first update past this many bytes.
     cancel_above: Option<u64>,
+    /// Cancel on the first update after a "verifying" stage.
+    cancel_after_verify: bool,
     updates: Vec<(u64, Option<u64>)>,
     errors: Vec<String>,
     stages: Vec<String>,
@@ -28,6 +30,7 @@ impl Fake {
         Fake {
             cancel: false,
             cancel_above: None,
+            cancel_after_verify: false,
             updates: vec![],
             errors: vec![],
             stages: vec![],
@@ -41,7 +44,10 @@ impl Progress for Fake {
     }
     fn update(&mut self, done: u64, total: Option<u64>) -> Flow {
         self.updates.push((done, total));
-        if self.cancel || self.cancel_above.is_some_and(|n| done > n) {
+        if self.cancel
+            || self.cancel_above.is_some_and(|n| done > n)
+            || (self.cancel_after_verify && self.stages.iter().any(|s| s == "verifying"))
+        {
             Flow::Cancel
         } else {
             Flow::Continue
@@ -227,7 +233,7 @@ fn fetch_cancel_keeps_part() {
     let mut e = good();
     let before = fs::read(&e.rom).unwrap();
     let mut p = Fake::new();
-    p.cancel = true;
+    p.cancel_above = Some(0); // past the pre-request update
     let r = fetch(&e.paths, &mut e.state, &client(&server), &e.rom, 0, &mut p).unwrap();
     assert!(matches!(r, Fetched::Cancelled));
     assert!(e.tmp.join("7.part").exists());
@@ -1632,4 +1638,50 @@ fn user_folder_during_download_stays_theirs() {
     assert_eq!(status(&e), Status::Remote);
     assert!(manifest::read(&e.state.manifest_path(7)).unwrap().is_none());
     assert_eq!(fs::read(e.rom.join("mine.txt")).unwrap(), b"mine");
+}
+
+#[test]
+fn cancel_before_first_request_requests_nothing() {
+    let mut server = mockito::Server::new();
+    let files = two_discs();
+    mock_detail(&mut server, &files);
+    let file_mocks: Vec<_> = files
+        .iter()
+        .map(|f| mock_file(&mut server, f).expect(0))
+        .collect();
+    let mut e = psx_game(&files);
+    let mut p = Fake::new();
+    p.cancel = true; // the update before the first request cancels
+    let r = fetch(&e.paths, &mut e.state, &client(&server), &e.rom, 0, &mut p).unwrap();
+    assert!(matches!(r, Fetched::Cancelled), "{r:?}");
+    assert_eq!(p.updates.len(), 1);
+    for m in &file_mocks {
+        m.assert();
+    }
+    assert_eq!(status(&e), Status::Remote);
+}
+
+#[test]
+fn cancel_between_files_keeps_finished_file_and_skips_next_request() {
+    let mut server = mockito::Server::new();
+    let files = two_discs();
+    mock_detail(&mut server, &files);
+    let first = mock_file(&mut server, &files[0]).expect(1);
+    let rest: Vec<_> = files[1..]
+        .iter()
+        .map(|f| mock_file(&mut server, f).expect(0))
+        .collect();
+    let mut e = psx_game(&files);
+    let mut p = Fake::new();
+    p.cancel_after_verify = true; // cancels before file 2's request
+    let r = fetch(&e.paths, &mut e.state, &client(&server), &e.rom, 0, &mut p).unwrap();
+    assert!(matches!(r, Fetched::Cancelled), "{r:?}");
+    first.assert();
+    for m in &rest {
+        m.assert();
+    }
+    assert_eq!(status(&e), Status::Remote);
+    let stage = e.tmp.join("7");
+    assert!(stage.join("Game (Disc 1).cue").exists());
+    assert!(!stage.join("Game (Disc 1).bin").exists());
 }

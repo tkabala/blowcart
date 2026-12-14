@@ -41,8 +41,9 @@ fn classify(e: &anyhow::Error) -> Option<bool> {
                 return Some(false);
             }
             retry = true;
-        } else if cause.is::<reqwest::Error>() {
-            retry = true;
+        } else if let Some(r) = cause.downcast_ref::<reqwest::Error>() {
+            // A body that won't parse or a request we built wrong fails again.
+            retry |= !(r.is_decode() || r.is_builder());
         } else if let Some(io) = cause.downcast_ref::<std::io::Error>() {
             retry |= matches!(
                 io.kind(),
@@ -89,6 +90,21 @@ mod tests {
         let e = transient(anyhow!("boom")).context("outer");
         assert!(is_retryable(&e));
         assert_eq!(format!("{e:#}"), "outer: boom");
+    }
+
+    #[test]
+    fn decode_error_not_retryable() {
+        let mut server = mockito::Server::new();
+        let _m = server.mock("GET", "/").with_body("not json").create();
+        let err = reqwest::blocking::get(server.url())
+            .unwrap()
+            .json::<Vec<u32>>()
+            .unwrap_err();
+        assert!(err.is_decode());
+        let e = Err::<(), _>(err)
+            .context("unexpected response from RomM")
+            .unwrap_err();
+        assert!(!is_retryable(&e));
     }
 
     #[test]

@@ -389,6 +389,13 @@ fn download_verified(
     }
     let mut last_err = None;
     for _ in 0..2 {
+        // The request below can stall for a long time: tell the UI the worker
+        // is in a download again (so cancelling needn't wait) and honour a
+        // cancel that came in meanwhile.
+        let have = fs::metadata(part).map(|m| m.len()).unwrap_or(0);
+        if matches!(progress.update(have, Some(ph.size)), Flow::Cancel) {
+            return Ok(false);
+        }
         let outcome = get(part, &mut |d, t| progress.update(d, t.or(Some(ph.size))))?;
         if matches!(outcome, Download::Cancelled) {
             return Ok(false);
@@ -618,6 +625,11 @@ fn fetch_dir(
         }
         let mut last_err = None;
         for _ in 0..2 {
+            // See `download_verified`: the request may stall.
+            let have = size_of(&part).unwrap_or(0);
+            if matches!(progress.update(base + have, Some(total)), Flow::Cancel) {
+                return Ok(Fetched::Cancelled);
+            }
             let outcome = job
                 .romm
                 .download_file(f.id, &f.file_name, &part, &mut |d, _| {

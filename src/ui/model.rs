@@ -333,6 +333,20 @@ mod tests {
     }
 
     #[test]
+    fn stage_then_request_allows_abandon() {
+        let t0 = Instant::now();
+        let mut m = Model::new(t0);
+        m.worker(Msg::Stage("verifying".into()), t0);
+        m.worker(bytes(0), t0);
+        m.button(Button::B, t0);
+        assert_eq!(m.tick(t0 + Duration::from_millis(1900)), Action::None);
+        assert_eq!(
+            m.tick(t0 + Duration::from_secs(2)),
+            Action::Close(Exit::Cancelled)
+        );
+    }
+
+    #[test]
     fn bytes_after_cancel_allows_abandon() {
         let t0 = Instant::now();
         let mut m = Model::new(t0);
