@@ -1,4 +1,4 @@
-use blowcart::config::{BaseUrl, Config, RommConfig};
+use blowcart::config::BaseUrl;
 use blowcart::play;
 use blowcart::romm::{Download, Flow, Ingest, Romm, SessionEntry};
 use mockito::Matcher;
@@ -611,27 +611,13 @@ fn device_id_registers_once_and_saves() {
         .expect(1)
         .create();
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("config.toml");
-    let mut cfg = Config {
-        romm: RommConfig {
-            url: BaseUrl::parse(&server.url()).unwrap(),
-            device_id: None,
-        },
-        esde: Default::default(),
-        sync: Default::default(),
-        platform_map: Default::default(),
-        cache: Default::default(),
-        play: Default::default(),
-    };
     let romm = client(&server, Some("t"));
 
-    assert_eq!(play::device_id(&mut cfg, &path, &romm).unwrap(), "abc");
-    assert_eq!(play::device_id(&mut cfg, &path, &romm).unwrap(), "abc");
+    assert_eq!(play::device_id(dir.path(), &romm).unwrap(), "abc");
+    assert_eq!(play::device_id(dir.path(), &romm).unwrap(), "abc");
     assert_eq!(
-        blowcart::config::load(&path)
+        blowcart::config::read_device_id(dir.path())
             .unwrap()
-            .romm
-            .device_id
             .as_deref(),
         Some("abc")
     );

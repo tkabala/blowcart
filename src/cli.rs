@@ -165,15 +165,11 @@ pub(crate) fn xdg_config_home() -> PathBuf {
 
 /// The RetroArch config, or the Flatpak path when there is none, so that
 /// `retroarch::enable` fails with its "start RetroArch once" error.
-pub(crate) fn retroarch_cfg() -> (PathBuf, bool) {
+pub(crate) fn retroarch_cfg() -> PathBuf {
     let home = home();
-    match crate::retroarch::config_path(&home, &xdg_config_home()) {
-        Some(p) => (p, true),
-        None => (
-            home.join(".var/app/org.libretro.RetroArch/config/retroarch/retroarch.cfg"),
-            false,
-        ),
-    }
+    crate::retroarch::config_path(&home, &xdg_config_home()).unwrap_or_else(|| {
+        home.join(".var/app/org.libretro.RetroArch/config/retroarch/retroarch.cfg")
+    })
 }
 
 /// The WebDAV address of RomM's RetroArch sync.
@@ -191,7 +187,7 @@ fn load_config() -> Result<Config> {
 
 fn retroarch_cmd(action: RetroarchCmd) -> Result<()> {
     use crate::retroarch::{self, CloudSync};
-    let (path, _) = retroarch_cfg();
+    let path = retroarch_cfg();
     if running::retroarch_running() {
         bail!("quit RetroArch first: it rewrites retroarch.cfg when it exits");
     }
@@ -247,10 +243,7 @@ fn login(url: &str, code: &str) -> Result<()> {
             cfg
         }
         false => Config {
-            romm: RommConfig {
-                url: base,
-                device_id: None,
-            },
+            romm: RommConfig { url: base },
             esde: EsdeOverrides::default(),
             sync: SyncConfig::default(),
             platform_map: BTreeMap::new(),
@@ -259,6 +252,8 @@ fn login(url: &str, code: &str) -> Result<()> {
         },
     };
     config::write_token(&config::config_dir(), &token)?;
+    // A new pairing may be another server or user: register again.
+    config::clear_device_id(&config::config_dir())?;
     config::save(&path, &cfg)?;
     println!(
         "paired with {}; config saved to {}",
@@ -335,13 +330,12 @@ fn sync_cmd(dry_run: bool, allow_mass_removal: bool) -> Result<i32> {
 
 /// Sends the queued play sessions to RomM and says how many went.
 fn send_sessions() -> Result<()> {
-    let (mut cfg, romm) = connect()?;
+    let (_, romm) = connect()?;
     let mut state = State::open(&state_path())?;
     if state.pending_sessions()?.is_empty() {
         return Ok(());
     }
-    let device = play::device_id(&mut cfg, &config_path(), &romm)?;
-    let r = play::send_pending(&mut state, &romm, Some(&device))?;
+    let r = play::send_queue(&mut state, &config::config_dir(), &romm)?;
     println!("play sessions sent: {}, rejected: {}", r.sent, r.failed);
     Ok(())
 }

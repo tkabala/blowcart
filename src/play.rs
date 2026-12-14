@@ -5,8 +5,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 
-use crate::config::{self, Config};
-use crate::romm::{Ingest, Romm, SessionEntry};
+use crate::config;
+use crate::romm::{Ingest, NotFound, Romm, SessionEntry};
 use crate::state::{PendingSession, State};
 
 /// RomM takes a batch of sessions per request; keep each one modest.
@@ -30,10 +30,10 @@ pub fn rfc3339_ms(unix_ms: i64) -> String {
 }
 
 /// This machine's id at RomM: the stored one, or a fresh registration
-/// (saved to the config so it happens once).
-pub fn device_id(cfg: &mut Config, cfg_path: &Path, romm: &Romm) -> Result<String> {
-    if let Some(id) = &cfg.romm.device_id {
-        return Ok(id.clone());
+/// (stored in `cfg_dir` so it happens once).
+pub fn device_id(cfg_dir: &Path, romm: &Romm) -> Result<String> {
+    if let Some(id) = config::read_device_id(cfg_dir)? {
+        return Ok(id);
     }
     let name = std::fs::read_to_string("/etc/hostname")
         .ok()
@@ -41,9 +41,22 @@ pub fn device_id(cfg: &mut Config, cfg_path: &Path, romm: &Romm) -> Result<Strin
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "blowcart".to_string());
     let id = romm.register_device(&name)?;
-    cfg.romm.device_id = Some(id.clone());
-    config::save(cfg_path, cfg)?;
+    config::write_device_id(cfg_dir, &id)?;
     Ok(id)
+}
+
+/// Registers if needed and sends the queue. If RomM doesn't know the stored
+/// device id (404), forgets it, registers again and retries once.
+pub fn send_queue(state: &mut State, cfg_dir: &Path, romm: &Romm) -> Result<SendReport> {
+    let device = device_id(cfg_dir, romm)?;
+    match send_pending(state, romm, Some(&device)) {
+        Err(e) if e.chain().any(|c| c.is::<NotFound>()) => {
+            config::clear_device_id(cfg_dir)?;
+            let device = device_id(cfg_dir, romm)?;
+            send_pending(state, romm, Some(&device))
+        }
+        r => r,
+    }
 }
 
 fn unix_ms(t: SystemTime) -> i64 {

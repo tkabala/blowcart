@@ -162,6 +162,25 @@ fn login_saves_config_and_token() {
 }
 
 #[test]
+fn login_forgets_the_device_id() {
+    let mut e = env(None);
+    e.server
+        .mock("POST", "/api/client-tokens/exchange")
+        .with_body(include_str!("fixtures/romm/exchange.json"))
+        .create();
+    let dir = e.home.path().join("cfg/blowcart");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("device_id"), "dev-1\n").unwrap();
+    let url = format!("{}/", e.server.url());
+    let o = cmd(&e)
+        .args(["login", "--url", &url, "--code", "ABCD"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(!dir.join("device_id").exists());
+}
+
+#[test]
 fn dry_run_writes_nothing() {
     let mut e = env(Some(""));
     let detail = e
@@ -874,13 +893,7 @@ fn sync_sends_queue() {
         .with_body(r#"{"results":[{"index":0,"status":"created","id":1,"detail":null}],"created_count":1,"skipped_count":0}"#)
         .expect(1)
         .create();
-    let dir = e.home.path().join("cfg/blowcart/config.toml");
-    let cfg = fs::read_to_string(&dir).unwrap();
-    fs::write(
-        &dir,
-        cfg.replacen("[romm]\n", "[romm]\ndevice_id = \"dev-1\"\n", 1),
-    )
-    .unwrap();
+    fs::write(e.home.path().join("cfg/blowcart/device_id"), "dev-1\n").unwrap();
     state_of(&e).queue_session(7, 0, 60_000).unwrap();
     let o = cmd(&e).arg("sync").output().unwrap();
     assert!(o.status.success(), "{}", stderr(&o));

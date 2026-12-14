@@ -29,14 +29,18 @@ impl Env {
         self.h().join("data/blowcart/state.db")
     }
     fn config(&self, url: &str) {
-        self.config_with(url, "device_id = \"dev-1\"\n", "");
+        self.config_with(url, "");
+        self.device("dev-1");
     }
-    fn config_with(&self, url: &str, romm_extra: &str, rest: &str) {
+    fn device(&self, id: &str) {
+        fs::write(self.h().join("cfg/blowcart/device_id"), format!("{id}\n")).unwrap();
+    }
+    fn config_with(&self, url: &str, rest: &str) {
         let dir = self.h().join("cfg/blowcart");
         fs::create_dir_all(&dir).unwrap();
         fs::write(
             dir.join("config.toml"),
-            format!("[romm]\nurl = \"{url}\"\n{romm_extra}{rest}"),
+            format!("[romm]\nurl = \"{url}\"\n{rest}"),
         )
         .unwrap();
         fs::write(dir.join("token"), "t0k\n").unwrap();
@@ -847,11 +851,8 @@ fn downloaded_game_reports_session() {
         .with_body(include_str!("fixtures/romm/play_sessions.json"))
         .expect(1)
         .create();
-    e.config_with(
-        &server.url(),
-        "device_id = \"dev-1\"\n",
-        "[play]\nmin_session_secs = 0\n",
-    );
+    e.config_with(&server.url(), "[play]\nmin_session_secs = 0\n");
+    e.device("dev-1");
     fs::write(e.rom(), BODY).unwrap();
     e.row(Status::Local);
     // A session needs some length even with a zero minimum.
@@ -889,7 +890,7 @@ fn first_launch_registers_device_once() {
         .with_body(SESSION_REPLY)
         .expect(1)
         .create();
-    e.config_with(&server.url(), "", "[play]\nmin_session_secs = 0\n");
+    e.config_with(&server.url(), "[play]\nmin_session_secs = 0\n");
     fs::write(e.rom(), BODY).unwrap();
     e.row(Status::Local);
     let o = e
@@ -907,18 +908,17 @@ fn first_launch_registers_device_once() {
     );
     reg.assert();
     m.assert();
+    let id = fs::read_to_string(e.h().join("cfg/blowcart/device_id")).unwrap();
+    assert_eq!(id.trim(), "dev-new");
     let cfg = fs::read_to_string(e.h().join("cfg/blowcart/config.toml")).unwrap();
-    assert!(cfg.contains("dev-new"), "{cfg}");
+    assert!(!cfg.contains("dev-new"), "{cfg}");
 }
 
 #[test]
 fn session_queued_when_romm_down() {
     let e = Env::new();
-    e.config_with(
-        "http://127.0.0.1:1",
-        "device_id = \"dev-1\"\n",
-        "[play]\nmin_session_secs = 0\n",
-    );
+    e.config_with("http://127.0.0.1:1", "[play]\nmin_session_secs = 0\n");
+    e.device("dev-1");
     fs::write(e.rom(), BODY).unwrap();
     e.row(Status::Local);
     let t = std::time::Instant::now();
@@ -940,11 +940,8 @@ fn users_own_rom_not_recorded() {
     let e = Env::new();
     let mut server = mockito::Server::new();
     let m = server.mock("POST", "/api/play-sessions").expect(0).create();
-    e.config_with(
-        &server.url(),
-        "device_id = \"dev-1\"\n",
-        "[play]\nmin_session_secs = 0\n",
-    );
+    e.config_with(&server.url(), "[play]\nmin_session_secs = 0\n");
+    e.device("dev-1");
     fs::write(e.rom(), b"real").unwrap();
     let o = e
         .cmd()
@@ -956,4 +953,97 @@ fn users_own_rom_not_recorded() {
     assert_eq!(o.status.code(), Some(0));
     m.assert();
     assert!(!e.state_path().exists() || queue(&e).is_empty());
+}
+
+#[test]
+fn session_queued_even_without_token() {
+    let e = Env::new();
+    e.config_with("http://127.0.0.1:1", "[play]\nmin_session_secs = 0\n");
+    fs::remove_file(e.h().join("cfg/blowcart/token")).unwrap();
+    fs::write(e.rom(), BODY).unwrap();
+    e.row(Status::Local);
+    let o = e
+        .cmd()
+        .arg("launch")
+        .arg(e.rom())
+        .args(["--", "sh", "-c", "sleep 0.05; exit 4"])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(4));
+    assert_eq!(queue(&e).len(), 1);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("warning"));
+}
+
+#[test]
+fn hanging_server_does_not_hold_up_exit() {
+    let e = Env::new();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    // Accept and never answer; keep the sockets open.
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for s in listener.incoming().flatten() {
+            held.push(s);
+        }
+    });
+    e.config_with(&url, "[play]\nmin_session_secs = 0\n");
+    e.device("dev-1");
+    fs::write(e.rom(), BODY).unwrap();
+    e.row(Status::Local);
+    let t = std::time::Instant::now();
+    let o = e
+        .cmd()
+        .arg("launch")
+        .arg(e.rom())
+        .args(["--", "sh", "-c", "sleep 0.05; exit 3"])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(3));
+    assert!(t.elapsed() < std::time::Duration::from_secs(7));
+    assert_eq!(queue(&e).len(), 1);
+}
+
+#[test]
+fn unknown_device_id_registers_again_and_retries() {
+    let e = Env::new();
+    let mut server = mockito::Server::new();
+    let first = server
+        .mock("POST", "/api/play-sessions")
+        .match_body(mockito::Matcher::PartialJsonString(
+            r#"{"device_id":"dev-old"}"#.into(),
+        ))
+        .with_status(404)
+        .expect(1)
+        .create();
+    let reg = server
+        .mock("POST", "/api/devices")
+        .with_body(r#"{"device_id":"dev-new","name":"x"}"#)
+        .expect(1)
+        .create();
+    let second = server
+        .mock("POST", "/api/play-sessions")
+        .match_body(mockito::Matcher::PartialJsonString(
+            r#"{"device_id":"dev-new"}"#.into(),
+        ))
+        .with_body(SESSION_REPLY)
+        .expect(1)
+        .create();
+    e.config_with(&server.url(), "[play]\nmin_session_secs = 0\n");
+    e.device("dev-old");
+    fs::write(e.rom(), BODY).unwrap();
+    e.row(Status::Local);
+    let o = e
+        .cmd()
+        .arg("launch")
+        .arg(e.rom())
+        .args(["--", "sleep", "0.05"])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0));
+    first.assert();
+    reg.assert();
+    second.assert();
+    assert!(queue(&e).is_empty());
+    let id = fs::read_to_string(e.h().join("cfg/blowcart/device_id")).unwrap();
+    assert_eq!(id.trim(), "dev-new");
 }

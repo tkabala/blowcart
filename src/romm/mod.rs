@@ -1,4 +1,4 @@
-//! Typed client for the RomM 5.4.1 API. Knows nothing about ES-DE.
+//! Typed client for the RomM 5.4.1 API (play sessions and devices: 5.5.2). Knows nothing about ES-DE.
 
 mod types;
 
@@ -21,6 +21,19 @@ use types::{DeviceCreated, Page, RomDetail, SessionResults, TokenExchange};
 const DEFAULT_PAGE_SIZE: u64 = 500;
 const DOWNLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 const PROGRESS_EVERY: Duration = Duration::from_millis(100);
+
+/// RomM answered 404. For a play-session send that means the stored device
+/// id is unknown to the server.
+#[derive(Debug)]
+pub struct NotFound(String);
+
+impl std::fmt::Display for NotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotFound {}
 
 /// What a progress callback wants the download to do next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -373,6 +386,9 @@ impl Romm {
                 "{what}: RomM said {}: token rejected, run login again ('{APP} login')",
                 resp.status()
             )),
+            StatusCode::NOT_FOUND => Err(anyhow::Error::new(NotFound(format!(
+                "{what}: RomM said 404 Not Found"
+            )))),
             s => {
                 let e = anyhow!("{what}: RomM said {s}");
                 Err(if retryable_status(s) { transient(e) } else { e })

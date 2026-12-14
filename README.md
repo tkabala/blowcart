@@ -92,7 +92,7 @@ Design: [docs/superpowers/specs/2026-12-05-blowcart-design.md](docs/superpowers/
 
 ## Requirements
 
-- RomM 5.4 or newer
+- RomM 5.4 or newer (RetroArch Cloud Sync and play sessions need RomM 5.5 or newer; verified on 5.5.2)
 - ES-DE (tested with the EmuDeck setup on SteamOS)
 
 ## Building

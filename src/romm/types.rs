@@ -1,4 +1,5 @@
-//! RomM 5.4.1 response shapes (from `tests/fixtures/romm/openapi-5.4.1.json`).
+//! RomM response shapes (from `tests/fixtures/romm/openapi-5.4.1.json`; the
+//! play-session and device types from `openapi-5.5.2.json`).
 //! Only the fields we use; serde ignores the rest.
 
 use serde::{Deserialize, Serialize};

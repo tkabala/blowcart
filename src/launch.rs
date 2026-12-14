@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Result, anyhow, bail};
 
 use crate::cli::{config_path, connect, home, state_path};
-use crate::config::{self, EsdeOverrides};
+use crate::config::{self, EsdeOverrides, PlayConfig};
 use crate::esde::paths::{self, EsdePaths};
 use crate::fetch::{self, Fetched};
 use crate::fsutil;
@@ -207,17 +207,25 @@ fn play(rom_id: u64, cmd: &[OsString]) -> i32 {
 
 fn after_play(rom_id: u64, start: SystemTime, end: SystemTime) -> Result<()> {
     let mut state = State::open(&state_path())?;
-    state.set_busy_timeout(Duration::from_millis(500))?;
+    state.set_busy_timeout(Duration::from_secs(2))?;
     let _ = state.set_last_played(rom_id, now());
-    let (mut cfg, romm) = connect()?;
-    let min = Duration::from_secs(cfg.play.min_session_secs);
-    play::record(&mut state, rom_id, start, end, min)?;
+    // Queue first: a config or token problem must not lose the session.
+    let min_secs = config::load(&config_path())
+        .map(|c| c.play.min_session_secs)
+        .unwrap_or_else(|_| PlayConfig::default().min_session_secs);
+    play::record(
+        &mut state,
+        rom_id,
+        start,
+        end,
+        Duration::from_secs(min_secs),
+    )?;
     if state.pending_sessions()?.is_empty() {
         return Ok(());
     }
+    let (_, romm) = connect()?;
     let romm = romm.with_api_timeout(SEND_TIMEOUT)?;
-    let device = play::device_id(&mut cfg, &config_path(), &romm)?;
-    play::send_pending(&mut state, &romm, Some(&device))?;
+    play::send_queue(&mut state, &config::config_dir(), &romm)?;
     Ok(())
 }
 

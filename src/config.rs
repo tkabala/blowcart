@@ -125,9 +125,6 @@ pub fn gib(bytes: u64) -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RommConfig {
     pub url: BaseUrl,
-    /// This machine's id at RomM, set by the first play-session send.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub device_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -247,4 +244,33 @@ pub fn write_token(dir: &Path, token: &str) -> Result<()> {
     f.sync_all()?;
     fs::rename(&tmp, &path)?;
     Ok(())
+}
+
+/// This machine's id at RomM, if one was stored (it lives in its own file,
+/// not in config.toml, so saving the id never rewrites the user's config).
+pub fn read_device_id(dir: &Path) -> Result<Option<String>> {
+    let path = dir.join("device_id");
+    match fs::read_to_string(&path) {
+        Ok(t) => Ok(Some(t.trim().to_string()).filter(|s| !s.is_empty())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+pub fn write_device_id(dir: &Path, id: &str) -> Result<()> {
+    fs::create_dir_all(dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(id.trim().as_bytes())?;
+    tmp.write_all(b"\n")?;
+    tmp.persist(dir.join("device_id"))?;
+    Ok(())
+}
+
+/// Forgets the stored device id (a missing file is fine).
+pub fn clear_device_id(dir: &Path) -> Result<()> {
+    match fs::remove_file(dir.join("device_id")) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
 }
