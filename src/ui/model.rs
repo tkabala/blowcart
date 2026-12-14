@@ -125,12 +125,14 @@ impl Model {
                     total: t,
                     speed,
                     eta,
+                    stage,
                     ..
                 },
                 Msg::Bytes { done, total },
             ) => {
                 let (s, e) = self.rate.sample(done, total);
                 (*d, *t, *speed, *eta) = (done, total, s, e);
+                *stage = "downloading".to_string();
                 self.worker = Worker::Interruptible;
                 Action::None
             }
@@ -202,6 +204,23 @@ mod tests {
             done,
             total: Some(100),
         }
+    }
+
+    #[test]
+    fn bytes_show_downloading() {
+        let t0 = Instant::now();
+        let mut m = Model::new(t0);
+        let stage = |m: &Model| match m.screen() {
+            Screen::Progress { stage, .. } => stage.clone(),
+            other => panic!("not progress: {other:?}"),
+        };
+        assert_eq!(stage(&m), "connecting");
+        m.worker(bytes(1), t0);
+        assert_eq!(stage(&m), "downloading");
+        m.worker(Msg::Stage("verifying".into()), t0);
+        assert_eq!(stage(&m), "verifying");
+        m.worker(bytes(2), t0);
+        assert_eq!(stage(&m), "downloading");
     }
 
     #[test]
