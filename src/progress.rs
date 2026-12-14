@@ -1,8 +1,6 @@
-//! Progress reporting for a download: a zenity window when there is a display,
-//! otherwise one line on stderr.
+//! Progress reporting for a download: the full-screen window (see `ui`) when
+//! there is a display, otherwise one line on stderr.
 
-use std::io::{self, Write};
-use std::process::{Child, Command, Stdio};
 use std::time::Instant;
 
 use crate::APP;
@@ -17,25 +15,13 @@ pub trait Progress {
     fn error(&mut self, message: &str);
 }
 
-/// Picks zenity when a display and the binary exist (and `BLOWCART_HEADLESS` is
-/// not `1`), else stderr. `title` is the game name.
-pub fn open(title: &str) -> Box<dyn Progress> {
+/// Whether to show the full-screen window: a display is set and
+/// `BLOWCART_HEADLESS` is not `1`. Otherwise progress goes to stderr.
+pub fn wants_window() -> bool {
     let headless = std::env::var("BLOWCART_HEADLESS").is_ok_and(|v| v == "1");
     let display = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
         || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
-    if !headless
-        && display
-        && on_path("zenity")
-        && let Ok(z) = ZenityProgress::spawn(title)
-    {
-        return Box::new(z);
-    }
-    Box::new(StderrProgress::new())
-}
-
-pub(crate) fn on_path(bin: &str) -> bool {
-    std::env::var_os("PATH")
-        .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(bin).is_file()))
+    !headless && display
 }
 
 pub(crate) fn mb(bytes: u64) -> String {
@@ -130,118 +116,9 @@ impl Progress for StderrProgress {
     }
 }
 
-/// Escapes text for zenity's Pango markup (`--progress` always parses it).
-fn escape_markup(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
-
-pub struct ZenityProgress {
-    child: Child,
-    rate: Rate,
-    cancelled: bool,
-}
-
-impl ZenityProgress {
-    pub fn spawn(title: &str) -> io::Result<ZenityProgress> {
-        let mut cmd = Command::new("zenity");
-        cmd.arg("--progress")
-            .arg(format!("--title={APP}"))
-            .arg(format!("--text={}", escape_markup(title)))
-            .args(["--percentage=0", "--time-remaining"]);
-        Self::spawn_with(cmd)
-    }
-
-    /// Test seam: runs `cmd` (stdin is forced to a pipe) as the progress window.
-    pub fn spawn_with(mut cmd: Command) -> io::Result<ZenityProgress> {
-        let child = cmd
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        Ok(ZenityProgress {
-            child,
-            rate: Rate::new(),
-            cancelled: false,
-        })
-    }
-
-    /// Only a non-zero exit (the user closed the window) or a failed write
-    /// while the child still runs counts as a cancel. A zero exit just stops
-    /// the updates.
-    fn send(&mut self, text: &str) -> Flow {
-        if self.cancelled {
-            return Flow::Cancel;
-        }
-        match self.child.try_wait() {
-            Ok(None) => {}
-            Ok(Some(st)) if st.success() => return Flow::Continue,
-            _ => {
-                self.cancelled = true;
-                return Flow::Cancel;
-            }
-        }
-        let ok = self
-            .child
-            .stdin
-            .as_mut()
-            .is_some_and(|s| s.write_all(text.as_bytes()).and_then(|_| s.flush()).is_ok());
-        if ok {
-            return Flow::Continue;
-        }
-        if matches!(self.child.try_wait(), Ok(Some(st)) if st.success()) {
-            return Flow::Continue;
-        }
-        self.cancelled = true;
-        Flow::Cancel
-    }
-
-    fn close(&mut self) {
-        drop(self.child.stdin.take());
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-impl Progress for ZenityProgress {
-    fn stage(&mut self, text: &str) {
-        self.send(&format!("#{text}\n"));
-    }
-
-    fn update(&mut self, done: u64, total: Option<u64>) -> Flow {
-        let pct = match total {
-            Some(t) if t > 0 => (done * 100 / t).min(99),
-            _ => 0,
-        };
-        let line = self.rate.line(done, total);
-        self.send(&format!("{pct}\n#{line}\n"))
-    }
-
-    fn error(&mut self, message: &str) {
-        self.close();
-        let _ = Command::new("zenity")
-            .args(["--error", "--no-wrap", "--no-markup"])
-            .arg(format!("--title={APP}"))
-            .arg(format!("--text={message}"))
-            .status();
-    }
-}
-
-impl Drop for ZenityProgress {
-    fn drop(&mut self) {
-        self.close();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn markup_escaped() {
-        assert_eq!(escape_markup("A & <B>"), "A &amp; &lt;B&gt;");
-    }
 
     #[test]
     fn stderr_line_format() {
@@ -262,32 +139,5 @@ mod tests {
             line.starts_with("downloading: 0.0 MB / 0.0 MB (10%)"),
             "{line}"
         );
-    }
-
-    #[test]
-    fn zenity_exit_zero_is_not_cancel() {
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", "read l; exit 0"]);
-        let mut z = ZenityProgress::spawn_with(cmd).unwrap();
-        for _ in 0..20 {
-            assert_eq!(z.update(1, Some(10)), Flow::Continue);
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-    }
-
-    #[test]
-    fn zenity_cancel_detected() {
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", "read l; exit 1"]);
-        let mut z = ZenityProgress::spawn_with(cmd).unwrap();
-        let mut flow = Flow::Continue;
-        for _ in 0..100 {
-            flow = z.update(1, Some(10));
-            if flow == Flow::Cancel {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        assert_eq!(flow, Flow::Cancel);
     }
 }

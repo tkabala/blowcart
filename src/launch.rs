@@ -9,6 +9,7 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow, bail};
@@ -23,6 +24,7 @@ use crate::progress::{self, Progress, StderrProgress};
 use crate::recover;
 use crate::state::{GameRow, State, Status};
 use crate::swap;
+use crate::ui;
 
 /// Whether two paths name the same file: same device and inode, or the same
 /// canonical path.
@@ -264,18 +266,37 @@ pub fn run(rom: &Path, cmd: &[OsString]) -> i32 {
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let mut progress = progress::open(&stem);
-    let fetched = prepare(rom, &ph, progress.as_mut());
-    let (mut state, rom_id, ready) = match fetched {
-        Ok(Some(v)) => v,
-        Ok(None) => return 1,
-        Err(e) => {
-            progress.error(&format!("{e:#}"));
-            return 1;
+    let outcome = if progress::wants_window() {
+        let info = lookup(rom)
+            .zip(esde_paths().ok())
+            .map(|(row, paths)| ui::game_info(&paths, &row))
+            .unwrap_or_else(|| ui::GameInfo {
+                title: stem.clone(),
+                system: String::new(),
+                cover: None,
+            });
+        let (rom, ph) = (rom.to_path_buf(), ph.clone());
+        let job: ui::Job<_> = Arc::new(move |p: &mut dyn Progress| prepare(&rom, &ph, p));
+        ui::run(info, job)
+    } else {
+        ui::UiOutcome::NoWindow
+    };
+    let (mut state, rom_id, ready) = match outcome {
+        ui::UiOutcome::Ready(v) => v,
+        ui::UiOutcome::Cancelled | ui::UiOutcome::Back => return 1,
+        // The window showed any error itself; with no window, stderr does.
+        ui::UiOutcome::NoWindow => {
+            let mut progress = StderrProgress::new();
+            match prepare(rom, &ph, &mut progress) {
+                Ok(Some(v)) => v,
+                Ok(None) => return 1,
+                Err(e) => {
+                    progress.error(&format!("{e:#}"));
+                    return 1;
+                }
+            }
         }
     };
-    // The zenity window closes on drop; it must be gone before the game starts.
-    drop(progress);
 
     let code = if ready == rom {
         spawn_wait(cmd)

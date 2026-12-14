@@ -164,7 +164,7 @@ egui running full screen through eframe, with gilrs for gamepad input and the ke
 - **Progress screen:** cover, title, system, progress bar, speed, time remaining, and stage (downloading, verifying, unpacking, syncing saves). **B** cancels.
 - **Error screen:** a short message and the action to take. **A** retries where that makes sense, **B** goes back.
 - **Conflict screen:** two cards (this device / other device, with time and size). **A** picks the highlighted card.
-- Interim (M2): until egui arrives in M4, a zenity progress window (with Cancel) is used when there is a display and zenity is installed; otherwise progress goes to stderr.
+- M4: the egui window above replaced the interim zenity progress window of M2 (see docs/superpowers/specs/2026-12-14-m4-ui-design.md).
 - With no display, or when `BLOWCART_HEADLESS=1` is set, progress is printed as lines on stderr.
 - Verified on 2026-12-08 (ROG Ally, SteamOS 3.9.5, ES-DE AppImage started from Steam in Game Mode, Flatpak RetroArch 1.22.2): a zenity window started by the wrapper is shown on top in Game Mode, the game then starts from the swapped file, and the wrapper gets the emulator's exit code after the game. What the wrapper sees there:
   - ES-DE expands `%EMULATOR_RETROARCH%`, `%CORE_RETROARCH%` and `%ROM%` inside the wrapper's arguments, so the wrapper gets absolute paths, one per argv entry. A ROM path with spaces and parentheses arrives intact.

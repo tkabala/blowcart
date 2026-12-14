@@ -6,7 +6,7 @@ use std::path::Path;
 use crate::cli;
 use crate::config::Config;
 use crate::esde::{paths, running, systems};
-use crate::progress::{mb, on_path};
+use crate::progress::mb;
 use crate::recover;
 use crate::state::State;
 
@@ -116,14 +116,6 @@ pub fn run(exe: &Path) -> Vec<Check> {
     let changed = wrapper(&cfg, &paths, &rows, exe, &mut out);
     part_files(&paths, &mut out);
 
-    if on_path("zenity") {
-        out.push(check(Level::Ok, "zenity found"));
-    } else {
-        out.push(check(
-            Level::Warn,
-            "zenity not found: download progress shows only in the terminal",
-        ));
-    }
     if changed && running::esde_running() {
         out.push(check(Level::Warn, "restart ES-DE to use it"));
     }

@@ -785,3 +785,40 @@ fn launch_after_finished_swap_without_manifest_or_romm() {
     assert!(rom.is_dir());
     assert_eq!(e.row_now().status, Status::Downloading);
 }
+
+#[test]
+fn headless_launch_prints_progress_lines() {
+    let e = Env::new();
+    let mut server = mockito::Server::new();
+    e.config(&server.url());
+    e.placeholder();
+    let _m = mock_rom(&mut server);
+    let out = e.h().join("out");
+    let o = e
+        .cmd()
+        .env("DISPLAY", ":99")
+        .arg("launch")
+        .arg(e.rom())
+        .arg("--")
+        .args(args_script(&out))
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(3));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("downloading:"), "{err}");
+    assert!(out.exists());
+}
+
+#[test]
+fn doctor_has_no_zenity_check() {
+    let e = Env::new();
+    let server = mockito::Server::new();
+    e.config(&server.url());
+    let o = e.cmd().arg("doctor").output().unwrap();
+    let all = format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(!all.contains("zenity"), "{all}");
+}

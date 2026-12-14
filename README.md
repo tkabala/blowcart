@@ -10,7 +10,7 @@ blowcart lists every game from your RomM server in ES-DE without copying the lib
 
 - `blowcart login --url <RomM URL> --code <pairing code>` pairs with RomM using a pairing code from its web UI. No password is stored on the device.
 - `blowcart sync` adds every RomM game to ES-DE: a placeholder file, a `gamelist.xml` entry and cover art. Your own gamelist edits are kept.
-- `blowcart launch <rom> -- <emulator command>` is what ES-DE runs. A placeholder is downloaded first, with a progress window if zenity is available. Real files launch straight away.
+- `blowcart launch <rom> -- <emulator command>` is what ES-DE runs. A placeholder is downloaded first, with a full-screen, gamepad-driven progress window (B cancels; on an error, A retries and B goes back), or progress lines on stderr when there is no display. Real files launch straight away.
 - `blowcart fetch <rom>` downloads one placeholder without launching it.
 - `blowcart doctor` checks the setup and re-adds the launch wrapper if it's missing.
 - `blowcart cache` lists downloaded games and manages the cache (see [Cache](#cache)).
