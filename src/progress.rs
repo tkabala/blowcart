@@ -59,13 +59,13 @@ pub fn format_line(done: u64, total: Option<u64>, speed_bps: f64, eta_secs: Opti
 
 /// Speed from the start of this run, so a resumed download does not count
 /// the bytes it already had.
-struct Rate {
+pub(crate) struct Rate {
     start: Instant,
     first: Option<u64>,
 }
 
 impl Rate {
-    fn new() -> Rate {
+    pub(crate) fn new() -> Rate {
         Rate {
             start: Instant::now(),
             first: None,
@@ -73,6 +73,12 @@ impl Rate {
     }
 
     fn line(&mut self, done: u64, total: Option<u64>) -> String {
+        let (speed, eta) = self.sample(done, total);
+        format_line(done, total, speed, eta)
+    }
+
+    /// Bytes per second and seconds left, from the start of this run.
+    pub(crate) fn sample(&mut self, done: u64, total: Option<u64>) -> (f64, Option<u64>) {
         // A retry restarts `done` near 0: take a fresh baseline.
         if self.first.is_some_and(|f| done < f) {
             self.first = None;
@@ -89,7 +95,7 @@ impl Rate {
             Some(t) if speed > 0.0 => Some((t.saturating_sub(done) as f64 / speed) as u64),
             _ => None,
         };
-        format_line(done, total, speed, eta)
+        (speed, eta)
     }
 }
 
