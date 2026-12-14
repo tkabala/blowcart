@@ -146,11 +146,15 @@ fn login(url: &str, code: &str) -> Result<()> {
             cfg
         }
         false => Config {
-            romm: RommConfig { url: base },
+            romm: RommConfig {
+                url: base,
+                device_id: None,
+            },
             esde: EsdeOverrides::default(),
             sync: SyncConfig::default(),
             platform_map: BTreeMap::new(),
             cache: Default::default(),
+            play: Default::default(),
         },
     };
     config::write_token(&config::config_dir(), &token)?;

@@ -1,5 +1,6 @@
-use blowcart::config::BaseUrl;
-use blowcart::romm::{Download, Flow, Romm};
+use blowcart::config::{BaseUrl, Config, RommConfig};
+use blowcart::play;
+use blowcart::romm::{Download, Flow, Ingest, Romm, SessionEntry};
 use mockito::Matcher;
 
 const PLATFORMS: &str = include_str!("fixtures/romm/platforms.json");
@@ -502,5 +503,137 @@ fn download_file_uses_file_id() {
         .unwrap();
     assert!(matches!(r, Download::Complete));
     assert_eq!(std::fs::read(&dest).unwrap(), b"0123456789");
+    m.assert();
+}
+
+const PLAY_SESSIONS: &str = include_str!("fixtures/romm/play_sessions.json");
+
+fn entries() -> Vec<SessionEntry> {
+    (0..3)
+        .map(|i| SessionEntry {
+            rom_id: 7 + i,
+            start_time: "2026-12-14T10:00:00.000Z".into(),
+            end_time: "2026-12-14T10:01:00.000Z".into(),
+            duration_ms: 60000,
+        })
+        .collect()
+}
+
+#[test]
+fn play_sessions_maps_results() {
+    let mut server = mockito::Server::new();
+    let m = server
+        .mock("POST", "/api/play-sessions")
+        .match_body(Matcher::Json(serde_json::json!({
+            "device_id": "dev-1",
+            "sessions": [
+                {"rom_id": 7, "start_time": "2026-12-14T10:00:00.000Z", "end_time": "2026-12-14T10:01:00.000Z", "duration_ms": 60000},
+                {"rom_id": 8, "start_time": "2026-12-14T10:00:00.000Z", "end_time": "2026-12-14T10:01:00.000Z", "duration_ms": 60000},
+                {"rom_id": 9, "start_time": "2026-12-14T10:00:00.000Z", "end_time": "2026-12-14T10:01:00.000Z", "duration_ms": 60000},
+            ]
+        })))
+        .with_status(201)
+        .with_header("content-type", "application/json")
+        .with_body(PLAY_SESSIONS)
+        .create();
+
+    let got = client(&server, Some("t"))
+        .play_sessions(Some("dev-1"), &entries())
+        .unwrap();
+
+    assert_eq!(
+        got,
+        vec![
+            Ingest::Created,
+            Ingest::Duplicate,
+            Ingest::Error("end_time is too far in the future".into())
+        ]
+    );
+    m.assert();
+}
+
+#[test]
+fn play_sessions_without_device_has_no_device_key() {
+    let mut server = mockito::Server::new();
+    let m = server
+        .mock("POST", "/api/play-sessions")
+        .match_body(Matcher::Regex(r#"^\{"sessions":\[.*\]\}$"#.into()))
+        .with_status(201)
+        .with_body(PLAY_SESSIONS)
+        .create();
+    client(&server, Some("t"))
+        .play_sessions(None, &entries())
+        .unwrap();
+    m.assert();
+}
+
+#[test]
+fn play_sessions_missing_index_is_error() {
+    let mut server = mockito::Server::new();
+    server
+        .mock("POST", "/api/play-sessions")
+        .with_status(201)
+        .with_body(r#"{"results":[{"index":1,"status":"created","id":5,"detail":null}]}"#)
+        .create();
+    let got = client(&server, Some("t"))
+        .play_sessions(None, &entries())
+        .unwrap();
+    assert!(matches!(got[0], Ingest::Error(_)));
+    assert_eq!(got[1], Ingest::Created);
+    assert!(matches!(got[2], Ingest::Error(_)));
+}
+
+#[test]
+fn register_device_returns_id() {
+    let mut server = mockito::Server::new();
+    let m = server
+        .mock("POST", "/api/devices")
+        .match_body(Matcher::PartialJson(
+            serde_json::json!({"name": "ally", "client": "blowcart"}),
+        ))
+        .with_status(200)
+        .with_body(r#"{"device_id":"abc","name":"ally","created_at":"2026-12-14T00:00:00"}"#)
+        .create();
+    assert_eq!(
+        client(&server, Some("t")).register_device("ally").unwrap(),
+        "abc"
+    );
+    m.assert();
+}
+
+#[test]
+fn device_id_registers_once_and_saves() {
+    let mut server = mockito::Server::new();
+    let m = server
+        .mock("POST", "/api/devices")
+        .with_status(200)
+        .with_body(r#"{"device_id":"abc","name":"x","created_at":"2026-12-14T00:00:00"}"#)
+        .expect(1)
+        .create();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let mut cfg = Config {
+        romm: RommConfig {
+            url: BaseUrl::parse(&server.url()).unwrap(),
+            device_id: None,
+        },
+        esde: Default::default(),
+        sync: Default::default(),
+        platform_map: Default::default(),
+        cache: Default::default(),
+        play: Default::default(),
+    };
+    let romm = client(&server, Some("t"));
+
+    assert_eq!(play::device_id(&mut cfg, &path, &romm).unwrap(), "abc");
+    assert_eq!(play::device_id(&mut cfg, &path, &romm).unwrap(), "abc");
+    assert_eq!(
+        blowcart::config::load(&path)
+            .unwrap()
+            .romm
+            .device_id
+            .as_deref(),
+        Some("abc")
+    );
     m.assert();
 }

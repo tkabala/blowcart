@@ -1,7 +1,7 @@
 //! RomM 5.4.1 response shapes (from `tests/fixtures/romm/openapi-5.4.1.json`).
 //! Only the fields we use; serde ignores the rest.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct Platform {
@@ -78,4 +78,38 @@ pub(crate) struct TokenExchange {
 #[derive(Debug, Deserialize)]
 pub(crate) struct RomDetail {
     pub files: Vec<RomFile>,
+}
+
+/// One play session as RomM's `POST /api/play-sessions` takes it.
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionEntry {
+    pub rom_id: u64,
+    pub start_time: String,
+    pub end_time: String,
+    pub duration_ms: u64,
+}
+
+/// What RomM did with one submitted session.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Ingest {
+    Created,
+    Duplicate,
+    Error(String),
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct SessionResults {
+    pub results: Vec<SessionResult>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct SessionResult {
+    pub index: usize,
+    pub status: String,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct DeviceCreated {
+    pub device_id: String,
 }

@@ -24,6 +24,27 @@ pub struct Config {
     pub platform_map: BTreeMap<String, String>,
     #[serde(default)]
     pub cache: CacheConfig,
+    #[serde(default)]
+    pub play: PlayConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlayConfig {
+    /// Sessions shorter than this many seconds aren't reported.
+    #[serde(default = "default_min_session_secs")]
+    pub min_session_secs: u64,
+}
+
+fn default_min_session_secs() -> u64 {
+    10
+}
+
+impl Default for PlayConfig {
+    fn default() -> Self {
+        PlayConfig {
+            min_session_secs: default_min_session_secs(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -104,6 +125,9 @@ pub fn gib(bytes: u64) -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RommConfig {
     pub url: BaseUrl,
+    /// This machine's id at RomM, set by the first play-session send.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

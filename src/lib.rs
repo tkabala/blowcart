@@ -12,6 +12,7 @@ pub mod launch;
 pub mod layout;
 pub mod manifest;
 pub mod placeholder;
+pub mod play;
 pub mod progress;
 pub mod recover;
 pub mod romm;

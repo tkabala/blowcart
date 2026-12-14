@@ -15,6 +15,7 @@ clap = { version = "4.6.10", features = ["derive"] }
 eframe = { version = "0.38.0", default-features = false, features = ["glow", "x11", "default_fonts"] }
 fs4 = "1.1.1"
 gilrs = "0.11.2"
+humantime = "2"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
 quick-xml = { version = "0.42.0", features = ["serialize"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }

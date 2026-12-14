@@ -15,8 +15,8 @@ use serde::de::DeserializeOwned;
 use crate::APP;
 use crate::config::BaseUrl;
 use crate::error::transient;
-pub use types::{ArchiveMember, Platform, Rom, RomFile, RomMetadatum};
-use types::{Page, RomDetail, TokenExchange};
+pub use types::{ArchiveMember, Ingest, Platform, Rom, RomFile, RomMetadatum, SessionEntry};
+use types::{DeviceCreated, Page, RomDetail, SessionResults, TokenExchange};
 
 const DEFAULT_PAGE_SIZE: u64 = 500;
 const DOWNLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(60);
@@ -104,6 +104,16 @@ impl Romm {
         Ok(self)
     }
 
+    /// Replaces the total timeout of API calls (and caps their connect timeout).
+    pub fn with_api_timeout(mut self, t: Duration) -> Result<Romm> {
+        self.http = Client::builder()
+            .user_agent(concat!("blowcart/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(t.min(Duration::from_secs(10)))
+            .timeout(t)
+            .build()?;
+        Ok(self)
+    }
+
     pub fn with_page_size(mut self, n: u64) -> Romm {
         self.page_size = n.max(1);
         self
@@ -117,6 +127,51 @@ impl Romm {
             .json(&serde_json::json!({ "code": code.trim() }));
         let t: TokenExchange = self.json(req, "pairing code exchange")?;
         Ok(t.raw_token)
+    }
+
+    /// Reports play sessions. One result per input, in input order: RomM
+    /// answers out of order and names each result by `index`.
+    pub fn play_sessions(
+        &self,
+        device_id: Option<&str>,
+        sessions: &[SessionEntry],
+    ) -> Result<Vec<Ingest>> {
+        let mut body = serde_json::json!({ "sessions": sessions });
+        if let Some(d) = device_id {
+            body["device_id"] = d.into();
+        }
+        let req = self
+            .auth(self.http.post(self.base.join("/api/play-sessions")))
+            .json(&body);
+        let r: SessionResults = self.json(req, "send play sessions")?;
+        let mut out: Vec<Ingest> = sessions
+            .iter()
+            .map(|_| Ingest::Error("RomM sent no result for this session".into()))
+            .collect();
+        for res in r.results {
+            let Some(slot) = out.get_mut(res.index) else {
+                continue;
+            };
+            *slot = match res.status.as_str() {
+                "created" => Ingest::Created,
+                "duplicate" => Ingest::Duplicate,
+                other => Ingest::Error(res.detail.unwrap_or_else(|| other.to_string())),
+            };
+        }
+        Ok(out)
+    }
+
+    /// Registers this machine with RomM and returns its device id.
+    pub fn register_device(&self, name: &str) -> Result<String> {
+        let req = self
+            .auth(self.http.post(self.base.join("/api/devices")))
+            .json(&serde_json::json!({
+                "name": name,
+                "client": "blowcart",
+                "client_version": env!("CARGO_PKG_VERSION"),
+            }));
+        let d: DeviceCreated = self.json(req, "register device")?;
+        Ok(d.device_id)
     }
 
     pub fn platforms(&self) -> Result<Vec<Platform>> {
