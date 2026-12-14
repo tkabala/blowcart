@@ -333,6 +333,70 @@ fn download_404_says_run_sync() {
 }
 
 #[test]
+fn download_500_is_retryable() {
+    let mut server = mockito::Server::new();
+    let _m = server
+        .mock("GET", "/api/roms/7/content/A.sfc")
+        .match_query(Matcher::Any)
+        .with_status(500)
+        .create();
+    let dir = tempfile::tempdir().unwrap();
+    let err = dl(
+        &client(&server, None),
+        "A.sfc",
+        &dir.path().join("A.sfc"),
+        &mut |_, _| Flow::Continue,
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("500"), "{err:#}");
+    assert!(blowcart::error::is_retryable(&err), "{err:#}");
+}
+
+#[test]
+fn download_404_not_retryable() {
+    let mut server = mockito::Server::new();
+    let _m = server
+        .mock("GET", "/api/roms/7/content/A.sfc")
+        .match_query(Matcher::Any)
+        .with_status(404)
+        .create();
+    let dir = tempfile::tempdir().unwrap();
+    let err = dl(
+        &client(&server, None),
+        "A.sfc",
+        &dir.path().join("A.sfc"),
+        &mut |_, _| Flow::Continue,
+    )
+    .unwrap_err();
+    assert!(!blowcart::error::is_retryable(&err), "{err:#}");
+}
+
+#[test]
+fn download_interrupted_is_retryable() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let h = std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = s.read(&mut buf);
+        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\nabcde")
+            .unwrap();
+        s.flush().unwrap();
+        // drop: the body ends short of its Content-Length
+    });
+    let c = Romm::new(BaseUrl::parse(&format!("http://{addr}")).unwrap(), None).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("A.sfc");
+    let err = c
+        .download(7, "A.sfc", &dest, &mut |_, _| Flow::Continue)
+        .unwrap_err();
+    assert!(blowcart::error::is_retryable(&err), "{err:#}");
+    assert_eq!(std::fs::read(&dest).unwrap(), b"abcde");
+    h.join().unwrap();
+}
+
+#[test]
 fn download_stall_errors_and_keeps_partial() {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

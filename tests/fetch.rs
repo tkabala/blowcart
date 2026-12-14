@@ -937,6 +937,7 @@ fn unpack_single_member_must_match_game_sha1() {
     let mut p = Fake::new();
     let err = fetch(&e.paths, &mut e.state, &client(&server), &e.rom, 0, &mut p).unwrap_err();
     assert!(format!("{err:#}").contains("sha1 mismatch"), "{err:#}");
+    assert!(blowcart::error::is_retryable(&err), "{err:#}");
     assert!(placeholder::read(&e.rom).unwrap().is_some());
     assert_eq!(tmp_leftovers(&e), Vec::<String>::new());
     assert_eq!(

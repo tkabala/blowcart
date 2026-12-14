@@ -8,6 +8,7 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use crate::cache;
 use crate::config::gib;
+use crate::error::transient;
 use crate::esde::paths::EsdePaths;
 use crate::fsutil;
 use crate::layout::{self, Launch};
@@ -462,7 +463,9 @@ fn fetch_unpack(
         if !got.eq_ignore_ascii_case(want) {
             let _ = fs::remove_file(part);
             let _ = fs::remove_dir_all(stage);
-            bail!("sha1 mismatch in {only}: got {got}, expected {want}");
+            return Err(transient(anyhow!(
+                "sha1 mismatch in {only}: got {got}, expected {want}"
+            )));
         }
     }
     let installed = install_unpacked(job, stage, &members, manifest_path, progress);
@@ -735,12 +738,16 @@ pub(crate) fn verify_named(path: &Path, name: &str, size: u64, sha1: Option<&str
 pub(crate) fn verify(part: &Path, size: u64, sha1: Option<&str>) -> Result<()> {
     let len = fs::metadata(part)?.len();
     if len != size {
-        bail!("size mismatch: got {len} bytes, expected {size}");
+        return Err(transient(anyhow!(
+            "size mismatch: got {len} bytes, expected {size}"
+        )));
     }
     if let Some(want) = sha1 {
         let got = fsutil::sha1_file(part)?;
         if !got.eq_ignore_ascii_case(want) {
-            bail!("sha1 mismatch: got {got}, expected {want}");
+            return Err(transient(anyhow!(
+                "sha1 mismatch: got {got}, expected {want}"
+            )));
         }
     }
     Ok(())

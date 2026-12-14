@@ -14,6 +14,7 @@ use serde::de::DeserializeOwned;
 
 use crate::APP;
 use crate::config::BaseUrl;
+use crate::error::transient;
 pub use types::{ArchiveMember, Platform, Rom, RomFile, RomMetadatum};
 use types::{Page, RomDetail, TokenExchange};
 
@@ -231,7 +232,12 @@ impl Romm {
             ));
         }
         if !status.is_success() {
-            return Err(anyhow!("download: RomM said {status}"));
+            let e = anyhow!("download: RomM said {status}");
+            return Err(if retryable_status(status) {
+                transient(e)
+            } else {
+                e
+            });
         }
 
         let resumed = status == StatusCode::PARTIAL_CONTENT;
@@ -261,7 +267,9 @@ impl Romm {
         let mut buf = vec![0u8; 64 * 1024];
         let mut last_report: Option<Instant> = None;
         loop {
-            let n = resp.read(&mut buf).context("download interrupted")?;
+            let n = resp
+                .read(&mut buf)
+                .map_err(|e| transient(anyhow::Error::new(e).context("download interrupted")))?;
             if n == 0 {
                 break;
             }
@@ -280,7 +288,9 @@ impl Romm {
         if let Some(t) = total
             && done < t
         {
-            return Err(anyhow!("download ended early ({done} of {t} bytes)"));
+            return Err(transient(anyhow!(
+                "download ended early ({done} of {t} bytes)"
+            )));
         }
         // The file is whole: a Cancel now has nothing left to stop.
         on_progress(done, total.or(Some(done)));
@@ -308,7 +318,10 @@ impl Romm {
                 "{what}: RomM said {}: token rejected, run login again ('{APP} login')",
                 resp.status()
             )),
-            s => Err(anyhow!("{what}: RomM said {s}")),
+            s => {
+                let e = anyhow!("{what}: RomM said {s}");
+                Err(if retryable_status(s) { transient(e) } else { e })
+            }
         }
     }
 
@@ -317,4 +330,9 @@ impl Romm {
         resp.json()
             .with_context(|| format!("{what}: unexpected response from RomM"))
     }
+}
+
+/// Server-side or throttling statuses a retry can outlast.
+fn retryable_status(s: StatusCode) -> bool {
+    s.is_server_error() || s == StatusCode::REQUEST_TIMEOUT || s == StatusCode::TOO_MANY_REQUESTS
 }
