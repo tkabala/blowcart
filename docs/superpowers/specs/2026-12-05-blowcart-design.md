@@ -56,9 +56,9 @@ Approaches considered and rejected:
 - Unmanaged files are never removed.
 - `uninstall` strips only our prefix.
 
-### 3.2 RomM 5.4.1 features we rely on
+### 3.2 RomM 5.5.2 features we rely on
 
-From the source at tag `5.4.1` (`backend/endpoints/`):
+From the source at tag `5.4.1` (`backend/endpoints/`), and tested against RomM 5.5.2 from M5 on:
 
 | Need | Endpoint(s) |
 |---|---|
@@ -67,8 +67,8 @@ From the source at tag `5.4.1` (`backend/endpoints/`):
 | Library | `/api/platforms`, `/api/roms` (paged), `/api/roms/{id}`, `GET`/`HEAD /api/roms/{id}/content/{file_name}` to download the whole game (`HEAD` gives the size before downloading), `GET /api/roms/{id}` (its `files` list) and `/api/roms/{file_id}/files/content/{file_name}` (the file's id, not the game's) to list and download the files of a multi-file game, and `GET /api/roms/by-hash` to re-link a game whose RomM ID changed. |
 | Media | Cover URLs from the ROM details. |
 | Save sync | `POST /api/sync/negotiate`: the client sends its saves (rom_id, slot, content_hash) and the server returns operations (upload / download / conflict / delete / no_op). Then `POST /api/saves` (upload, with `device_id`, `slot`, `content_hash`), `GET /api/saves/{id}/content`, `POST /api/saves/{id}/downloaded`, and `POST /api/sync/sessions/{id}/complete`. Saves we want kept in sync use the stable slot `autosave`; saves with no slot are treated as archive copies. |
-| RetroArch saves | `/retroarch/…` is a WebDAV server for RetroArch's built-in Cloud Sync. |
-| Play time | `POST /api/play-sessions` |
+| RetroArch saves | `/api/sync/retroarch/` is a WebDAV server for RetroArch's built-in Cloud Sync. It needs a RomM username and password (Basic auth); a client token only works as a Bearer token, which RetroArch can't send. |
+| Play time | `POST /api/play-sessions`, sent for every launch (queued when RomM can't be reached). |
 
 The exact request and response shapes are confirmed against the live 5.4.1 OpenAPI schema (`/api/openapi.json`) in the first implementation task, and saved as test data.
 
@@ -136,10 +136,10 @@ A built-in table from RomM platform slug (`fs_slug`) to ES-DE system name (for e
    - Check size and SHA-1; on a mismatch, retry once from scratch. Then unpack if needed.
    - Multi-file games become a folder named like a file, `<system>/<name>.m3u/`, holding the files and the `.m3u` (M3; see [the M3 design](2026-12-09-m3-real-games-design.md)).
    - Re-check that the target is still our placeholder, then rename atomically over it. Update `state` to `local`.
-4. Saves before play: sync negotiation for this game. Download operations run; conflicts open the conflict screen (see §5.3).
+4. Saves before play: RetroArch games are synced by RetroArch Cloud Sync itself, so the wrapper does nothing here. Standalone emulators wait for the deferred save sync (§6).
 5. Close the UI, replace the placeholder path in `cmd` with the final launch path (needed only when the path changed), run `cmd`, and wait. Record `last_played`.
-6. Saves after play: sync negotiation, then uploads. If this fails, the upload is queued in `state` and retried on the next `sync` or `launch`. It never blocks the return to ES-DE.
-7. Report the play session (start, end, duration). On failure it's queued the same way.
+6. Saves after play: RetroArch Cloud Sync uploads on content close; the wrapper does nothing. Standalone emulators wait for the deferred save sync (§6).
+7. Record the play session (start, end, duration) in the `state` queue and try to send it to RomM (5 s timeout). On failure it stays queued and is retried on the next `launch` or `sync`. It never blocks the return to ES-DE. See [the M5 design](2026-12-14-m5-saves-design.md).
 8. Exit with the emulator's exit code.
 
 ### 5.3 Errors
@@ -149,21 +149,21 @@ A built-in table from RomM platform slug (`fs_slug`) to ES-DE system name (for e
 | User cancels the download | The `.part` file is kept for resuming. Return to ES-DE. |
 | Hash mismatch | Delete the `.part` file, retry once, then show the error. |
 | Disk full after clearing old games | The UI shows how much space is needed and how much is free. |
-| Save conflict | The UI shows both versions (device and timestamp) and asks which to keep. The losing version is backed up to `~/.local/share/blowcart/save-backups/`. |
+| Save conflict | RetroArch handles conflicts itself. The blowcart conflict screen is deferred along with the standalone save sync (§6). Planned: the UI shows both versions (device and timestamp) and asks which to keep. The losing version is backed up to `~/.local/share/blowcart/save-backups/`. |
 | Save upload or play-session report fails | Queued and retried later, without showing anything. Shown in `status`. |
 | Wrapper missing (EmuDeck reset) | Placeholders would reach the emulator unchanged. Prevented by the `doctor` check on every sync. |
 | ES-DE running during `sync` | Deferred (see §5.1). |
 
 ## 6. Save sync detail
-- **RetroArch:** `setup` turns on RetroArch Cloud Sync (`cloud_sync_enable`, `cloud_sync_driver = "webdav"`, `cloud_sync_url = <romm>/retroarch/`, and credentials) in the EmuDeck RetroArch config. RetroArch then syncs saves itself on content load and close. The wrapper skips its own save steps for RetroArch commands. To check on a device: the exact config keys, the authentication method the WebDAV endpoint accepts, and how it behaves with EmuDeck's save paths.
-- **Standalone emulators:** a per-emulator table of save-file locations for the given game. v1 covers the emulators EmuDeck installs by default, in priority order: PCSX2, DuckStation, PPSSPP, Dolphin, then others as time allows. Slot `autosave`, `device_id` = this device.
+- **RetroArch:** `blowcart retroarch enable` turns on RetroArch Cloud Sync (`cloud_sync_enable`, `cloud_sync_driver = "webdav"`, `webdav_url = <romm>/api/sync/retroarch/`, `webdav_username` and `webdav_password`) in the EmuDeck RetroArch config, for saves only. `setup` (M6) will call it. RetroArch then syncs saves itself on content load and close. The wrapper skips its own save steps for RetroArch commands. The RomM username and password are stored in plain text in `retroarch.cfg`. Details and the device findings: [the M5 design](2026-12-14-m5-saves-design.md).
+- **Standalone emulators (deferred, see [the M5 design](2026-12-14-m5-saves-design.md)):** not built in M5. On the Ally every blowcart system except Switch and PS3 launches a RetroArch core by default, so the table would be code nothing uses; it waits until someone asks for it. Planned: a per-emulator table of save-file locations for the given game. v1 covers the emulators EmuDeck installs by default, in priority order: PCSX2, DuckStation, PPSSPP, Dolphin, then others as time allows. Slot `autosave`, `device_id` = this device.
 - Emulators not in the table: no save sync, and `status` says so.
 
 ## 7. UI
 egui running full screen through eframe, with gilrs for gamepad input and the keyboard as a fallback.
 - **Progress screen:** cover, title, system, progress bar, speed, time remaining, and stage (downloading, verifying, unpacking, syncing saves). **B** cancels.
 - **Error screen:** a short message and the action to take. **A** retries where that makes sense, **B** goes back.
-- **Conflict screen:** two cards (this device / other device, with time and size). **A** picks the highlighted card.
+- **Conflict screen (deferred with the standalone save sync, §6):** two cards (this device / other device, with time and size). **A** picks the highlighted card.
 - M4: the egui window above replaced the interim zenity progress window of M2 (see docs/superpowers/specs/2026-12-14-m4-ui-design.md).
 - With no display, or when `BLOWCART_HEADLESS=1` is set, progress is printed as lines on stderr.
 - Verified on 2026-12-08 (ROG Ally, SteamOS 3.9.5, ES-DE AppImage started from Steam in Game Mode, Flatpak RetroArch 1.22.2): a zenity window started by the wrapper is shown on top in Game Mode, the game then starts from the swapped file, and the wrapper gets the emulator's exit code after the game. What the wrapper sees there:
@@ -197,7 +197,7 @@ egui running full screen through eframe, with gilrs for gamepad input and the ke
 ## 10. Verifications still open (do these before the parts that depend on them)
 1. **Resolved (2026-12-08).** The progress window is shown on top in Game Mode (see §7).
 2. **Resolved (M2).** Whether ES-DE ignores games inside hidden folders: avoided. The author's ES-DE has `ShowHiddenFiles=true`, so the download temp dir lives at `<roms_dir>/.blowcart/tmp/`, outside every system dir. (M3 avoids hidden folders too: multi-file games use a folder named like a file; see the M3 design §8.)
-3. On a device: what authentication RomM's RetroArch WebDAV endpoint accepts (client token or basic auth), and the RetroArch config keys.
+3. **Resolved (M5, Task 0).** RomM's RetroArch WebDAV endpoint accepts a RomM username and password only, and the RetroArch keys are `webdav_url`, `webdav_username` and `webdav_password`. See [the M5 design](2026-12-14-m5-saves-design.md) §5.1.
 4. Against 5.4.1: exact request and response schemas (record `openapi.json`).
 5. **Resolved (M2).** `--appimage-extract usr/share/es-de/resources/systems/linux/es_systems.xml` extracts only that file in about 14 ms; no mount or squashfs reading needed.
 
@@ -206,7 +206,7 @@ egui running full screen through eframe, with gilrs for gamepad input and the ke
 2. **M2: play.** The wrapper in `custom_systems`, `launch` with an interim zenity progress window (stderr when there is no display or zenity; egui replaces it in M4), `fetch` for single files, and `doctor`.
 3. **M3: real games.** Archives (zip), multi-disc and multi-file games, and the `cache` module. Design: [2026-12-09-m3-real-games-design.md](2026-12-09-m3-real-games-design.md).
 4. **M4: UI.** The egui progress and error screens with gamepad support. Design: [2026-12-14-m4-ui-design.md](2026-12-14-m4-ui-design.md).
-5. **M5: saves and play time.** RetroArch Cloud Sync setup, standalone emulator saves, play sessions, and the conflict screen (moved from M4).
+5. **M5: saves and play time.** RetroArch Cloud Sync setup (`retroarch enable`/`disable`) and play sessions. Standalone emulator saves and the conflict screen are deferred. Design: [2026-12-14-m5-saves-design.md](2026-12-14-m5-saves-design.md).
 6. **M6: release.** `setup` and `uninstall`, systemd units, CI and releases, README and docs.
 
 Each milestone produces a usable, testable state on the author's Ally.

@@ -54,13 +54,38 @@ blowcart cache trim         # on each drive, evict least recently played games u
 
 `<game>` is a RomM id or the game's path. Eviction only touches games blowcart downloaded: files and folders you put in your ROM folders yourself, including your own `Name.m3u/` folders that sync linked, are never evicted or swept. A downloaded folder game that holds a file blowcart didn't put there (a `.sbi`, a patch, a save) is never evicted either: launches pass it over, `cache trim` skips it and says so, and `cache evict` refuses, naming the file. Games that RomM no longer lists ("orphaned") are evicted only while ES-DE is not running.
 
+## Saves and play time
+
+RetroArch saves sync through RetroArch's own Cloud Sync, which talks to RomM over WebDAV. blowcart only switches it on:
+
+```sh
+blowcart retroarch enable --username <your RomM username>   # asks for the password
+blowcart retroarch disable
+```
+
+Add `--password-stdin` to read the password from one line of stdin instead of asking. Quit RetroArch first: both commands refuse while it runs, because RetroArch rewrites `retroarch.cfg` when it exits. `enable` backs the file up once as `retroarch.cfg.pre-blowcart`, changes only the Cloud Sync keys, and syncs saves only (not configs, system files or states). You need to have started RetroArch once so that `retroarch.cfg` exists. Running `enable` again changes nothing. `disable` turns Cloud Sync off and clears the URL and login it stored. `blowcart doctor` reports whether Cloud Sync is on and points at your RomM; it never changes it.
+
+RomM's WebDAV only accepts a RomM username and password, not the pairing token, so **the password is stored in plain text in `retroarch.cfg`**. Use an account you are comfortable with that on.
+
+**Standalone emulators (PCSX2, DuckStation, Dolphin, Ryujinx and so on) don't sync saves yet.** Only RetroArch games do.
+
+Every game you launch through blowcart, with any emulator, is reported to RomM as a play session (start, end and length) from this device. Sessions shorter than 10 seconds are dropped; change that with:
+
+```toml
+# ~/.config/blowcart/config.toml
+[play]
+min_session_secs = 10   # the default
+```
+
+The send never delays ES-DE: it gives up after 5 seconds, and the session stays queued. `sync` and the next launch retry the queue, and `blowcart status` shows how many sessions are waiting (and why one was rejected).
+
 ## Roadmap
 
 1. **Library in ES-DE.** Done.
 2. **Play:** download on launch through a wrapper around ES-DE's launch commands, plus `fetch` and `doctor`.
 3. **Real games:** multi-disc and multi-file games, zips and a cache with a size limit. Done.
 4. **UI:** a full-screen progress window you can use with a gamepad.
-5. **Saves and play time** synced through RomM.
+5. **Saves and play time** through RomM: RetroArch Cloud Sync and play sessions. Standalone emulator saves come later.
 6. **Release:** `setup`/`uninstall`, a systemd timer, prebuilt binaries and docs.
 
 Design: [docs/superpowers/specs/2026-12-05-blowcart-design.md](docs/superpowers/specs/2026-12-05-blowcart-design.md).
