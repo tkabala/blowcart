@@ -9,6 +9,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      # gilrs (gamepad input, M4) builds libudev-sys, which needs libudev's headers.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libudev-dev pkg-config
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
