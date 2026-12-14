@@ -66,6 +66,8 @@ pub fn run(exe: &Path) -> Vec<Check> {
         )),
     }
 
+    out.push(retroarch_check(&cfg));
+
     let paths = match paths::discover(&cli::home(), &cfg.esde) {
         Ok(p) => p,
         Err(e) => {
@@ -120,6 +122,34 @@ pub fn run(exe: &Path) -> Vec<Check> {
         out.push(check(Level::Warn, "restart ES-DE to use it"));
     }
     out
+}
+
+/// Reports whether RetroArch Cloud Sync points at this RomM. Never repairs.
+fn retroarch_check(cfg: &Config) -> Check {
+    use crate::retroarch::{self, SyncState};
+    let Some(path) = retroarch::config_path(&cli::home(), &cli::xdg_config_home()) else {
+        return check(Level::Warn, "RetroArch config not found");
+    };
+    let text = match fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) => {
+            return check(
+                Level::Warn,
+                format!("RetroArch config {}: {e}", path.display()),
+            );
+        }
+    };
+    match retroarch::sync_state(&text, &cli::retroarch_url(&cfg.romm.url)) {
+        SyncState::On => check(Level::Ok, "RetroArch Cloud Sync to RomM is on"),
+        SyncState::Off => check(
+            Level::Warn,
+            "RetroArch Cloud Sync is off: run 'blowcart retroarch enable' to sync saves",
+        ),
+        SyncState::Elsewhere(u) => check(
+            Level::Warn,
+            format!("RetroArch Cloud Sync points at {u}, not this RomM"),
+        ),
+    }
 }
 
 fn wrapper(

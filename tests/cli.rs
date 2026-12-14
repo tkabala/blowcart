@@ -887,3 +887,103 @@ fn sync_sends_queue() {
     m.assert();
     assert!(state_of(&e).pending_sessions().unwrap().is_empty());
 }
+
+fn ra_cfg(e: &Env) -> std::path::PathBuf {
+    let dir = e
+        .home
+        .path()
+        .join(".var/app/org.libretro.RetroArch/config/retroarch");
+    fs::create_dir_all(&dir).unwrap();
+    dir.join("retroarch.cfg")
+}
+
+fn enable_ra(e: &Env) -> std::process::Output {
+    cmd(e)
+        .args([
+            "retroarch",
+            "enable",
+            "--username",
+            "tomek",
+            "--password-stdin",
+        ])
+        .write_stdin("secret\n")
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn retroarch_enable_writes_config() {
+    let e = env(Some(""));
+    let cfg = ra_cfg(&e);
+    fs::write(&cfg, "video_fullscreen = \"true\"\n").unwrap();
+    let o = enable_ra(&e);
+    assert!(o.status.success(), "{}{}", stdout(&o), stderr(&o));
+    assert!(
+        stdout(&o).contains("RetroArch Cloud Sync: on"),
+        "{}",
+        stdout(&o)
+    );
+    let text = fs::read_to_string(&cfg).unwrap();
+    assert!(
+        text.contains(&format!(
+            "webdav_url = \"{}/api/sync/retroarch/\"",
+            e.server.url()
+        )),
+        "{text}"
+    );
+    assert!(text.contains("webdav_username = \"tomek\""), "{text}");
+    assert!(text.contains("webdav_password = \"secret\""), "{text}");
+    assert!(text.contains("video_fullscreen = \"true\""), "{text}");
+    assert!(cfg.with_file_name("retroarch.cfg.pre-blowcart").exists());
+}
+
+#[test]
+fn retroarch_disable_turns_off() {
+    let e = env(Some(""));
+    let cfg = ra_cfg(&e);
+    fs::write(&cfg, "video_fullscreen = \"true\"\n").unwrap();
+    assert!(enable_ra(&e).status.success());
+    let o = cmd(&e).args(["retroarch", "disable"]).output().unwrap();
+    assert!(o.status.success(), "{}{}", stdout(&o), stderr(&o));
+    assert!(
+        stdout(&o).contains("RetroArch Cloud Sync: off"),
+        "{}",
+        stdout(&o)
+    );
+    let text = fs::read_to_string(&cfg).unwrap();
+    assert!(text.contains("cloud_sync_enable = \"false\""), "{text}");
+    assert!(!text.contains("secret"), "{text}");
+}
+
+#[test]
+fn retroarch_enable_without_config_fails() {
+    let e = env(Some(""));
+    let o = enable_ra(&e);
+    assert!(!o.status.success());
+    assert!(
+        stderr(&o).contains("start RetroArch once"),
+        "{}",
+        stderr(&o)
+    );
+    assert!(!e.home.path().join(".var").exists());
+}
+
+#[test]
+fn doctor_reports_retroarch_state() {
+    let e = synced();
+    let cfg = ra_cfg(&e);
+    fs::write(&cfg, "video_fullscreen = \"true\"\n").unwrap();
+    let o = cmd(&e).arg("doctor").output().unwrap();
+    assert!(
+        stdout(&o).contains("warn: RetroArch Cloud Sync is off"),
+        "{}",
+        stdout(&o)
+    );
+    assert!(enable_ra(&e).status.success());
+    let o = cmd(&e).arg("doctor").output().unwrap();
+    assert!(
+        stdout(&o).contains("ok: RetroArch Cloud Sync to RomM is on"),
+        "{}",
+        stdout(&o)
+    );
+}

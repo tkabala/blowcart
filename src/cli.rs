@@ -63,6 +63,11 @@ enum Command {
         #[arg(last = true, required = true)]
         cmd: Vec<OsString>,
     },
+    /// Switch RetroArch Cloud Sync to RomM on or off.
+    Retroarch {
+        #[command(subcommand)]
+        action: RetroarchCmd,
+    },
     /// Download games without launching them.
     Fetch {
         /// The ROM files to download.
@@ -74,6 +79,21 @@ enum Command {
         #[command(subcommand)]
         action: Option<CacheCmd>,
     },
+}
+
+#[derive(Subcommand)]
+enum RetroarchCmd {
+    /// Sync RetroArch saves with RomM (WebDAV). Needs your RomM login.
+    Enable {
+        /// Your RomM username (RomM's WebDAV takes a username and password, not the token).
+        #[arg(long)]
+        username: String,
+        /// Read the password from one line of stdin instead of asking.
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// Switch Cloud Sync off and clear the stored login.
+    Disable,
 }
 
 #[derive(Subcommand)]
@@ -110,6 +130,7 @@ pub fn run() -> i32 {
         Command::Launch { rom, cmd } => Ok(crate::launch::run(&rom, &cmd)),
         Command::Fetch { roms } => Ok(crate::launch::fetch_many(&roms)),
         Command::Cache { action } => cache_cmd(action),
+        Command::Retroarch { action } => retroarch_cmd(action).map(|()| 0),
     };
     match result {
         Ok(code) => code,
@@ -132,6 +153,85 @@ pub(crate) fn home() -> PathBuf {
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/"))
+}
+
+/// `$XDG_CONFIG_HOME`, else `$HOME/.config`.
+pub(crate) fn xdg_config_home() -> PathBuf {
+    match std::env::var_os("XDG_CONFIG_HOME") {
+        Some(v) if !v.is_empty() => PathBuf::from(v),
+        _ => home().join(".config"),
+    }
+}
+
+/// The RetroArch config, or the Flatpak path when there is none, so that
+/// `retroarch::enable` fails with its "start RetroArch once" error.
+pub(crate) fn retroarch_cfg() -> (PathBuf, bool) {
+    let home = home();
+    match crate::retroarch::config_path(&home, &xdg_config_home()) {
+        Some(p) => (p, true),
+        None => (
+            home.join(".var/app/org.libretro.RetroArch/config/retroarch/retroarch.cfg"),
+            false,
+        ),
+    }
+}
+
+/// The WebDAV address of RomM's RetroArch sync.
+pub(crate) fn retroarch_url(romm: &BaseUrl) -> String {
+    romm.join("/api/sync/retroarch/")
+}
+
+fn load_config() -> Result<Config> {
+    let path = config_path();
+    if !path.exists() {
+        bail!("no config at {}: run '{APP} login' first", path.display());
+    }
+    config::load(&path)
+}
+
+fn retroarch_cmd(action: RetroarchCmd) -> Result<()> {
+    use crate::retroarch::{self, CloudSync};
+    let (path, _) = retroarch_cfg();
+    if running::retroarch_running() {
+        bail!("quit RetroArch first: it rewrites retroarch.cfg when it exits");
+    }
+    match action {
+        RetroarchCmd::Enable {
+            username,
+            password_stdin,
+        } => {
+            let url = retroarch_url(&load_config()?.romm.url);
+            let password = if password_stdin {
+                let mut line = String::new();
+                std::io::stdin()
+                    .read_line(&mut line)
+                    .context("reading the password from stdin")?;
+                line.trim_end_matches(['\n', '\r']).to_string()
+            } else {
+                rpassword::prompt_password(format!("RomM password for {username}: "))
+                    .context("reading the password")?
+            };
+            if password.is_empty() {
+                bail!("the password is empty");
+            }
+            let cs = CloudSync {
+                url,
+                username,
+                password,
+            };
+            retroarch::enable(&path, &cs)?;
+            println!("RetroArch Cloud Sync: on ({})", cs.url);
+            println!(
+                "note: the password is stored in plain text in {}",
+                path.display()
+            );
+        }
+        RetroarchCmd::Disable => {
+            retroarch::disable(&path)?;
+            println!("RetroArch Cloud Sync: off");
+        }
+    }
+    Ok(())
 }
 
 fn login(url: &str, code: &str) -> Result<()> {
