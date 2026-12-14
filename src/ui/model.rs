@@ -106,6 +106,13 @@ impl Model {
     }
 
     pub fn worker(&mut self, msg: Msg, _now: Instant) -> Action {
+        // Track the worker on every screen: while cancelling, `tick` needs to
+        // know whether it is mid local work.
+        match &msg {
+            Msg::Stage(_) => self.worker = Worker::Local,
+            Msg::Bytes { .. } => self.worker = Worker::Interruptible,
+            Msg::Finished(_) => {}
+        }
         match (&mut self.screen, msg) {
             (Screen::Progress { stage, .. }, Msg::Stage(s)) => {
                 *stage = s;
@@ -294,6 +301,30 @@ mod tests {
         m.worker(Msg::Stage("installing".into()), t0);
         m.button(Button::B, t0);
         assert_eq!(m.tick(t0 + Duration::from_secs(10)), Action::None);
+    }
+
+    #[test]
+    fn stage_after_cancel_blocks_abandon() {
+        let t0 = Instant::now();
+        let mut m = Model::new(t0);
+        m.worker(bytes(10), t0);
+        m.button(Button::B, t0);
+        m.worker(Msg::Stage("verifying".into()), t0);
+        assert_eq!(m.tick(t0 + Duration::from_secs(10)), Action::None);
+    }
+
+    #[test]
+    fn bytes_after_cancel_allows_abandon() {
+        let t0 = Instant::now();
+        let mut m = Model::new(t0);
+        m.worker(Msg::Stage("installing".into()), t0);
+        m.button(Button::B, t0);
+        assert_eq!(m.tick(t0 + Duration::from_secs(10)), Action::None);
+        m.worker(bytes(10), t0);
+        assert_eq!(
+            m.tick(t0 + Duration::from_secs(2)),
+            Action::Close(Exit::Cancelled)
+        );
     }
 
     #[test]
