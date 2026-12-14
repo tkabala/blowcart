@@ -988,10 +988,12 @@ fn doctor_reports_retroarch_state() {
     fs::write(&cfg, "video_fullscreen = \"true\"\n").unwrap();
     let o = cmd(&e).arg("doctor").output().unwrap();
     assert!(
-        stdout(&o).contains("warn: RetroArch Cloud Sync is off"),
+        stdout(&o).contains("ok: RetroArch Cloud Sync is off\n"),
         "{}",
         stdout(&o)
     );
+    // Cloud Sync is experimental (README): doctor must not push users to it.
+    assert!(!stdout(&o).contains("retroarch enable"), "{}", stdout(&o));
     assert!(enable_ra(&e).status.success());
     let o = cmd(&e).arg("doctor").output().unwrap();
     assert!(

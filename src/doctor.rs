@@ -141,10 +141,8 @@ fn retroarch_check(cfg: &Config) -> Check {
     };
     match retroarch::sync_state(&text, &cli::retroarch_url(&cfg.romm.url)) {
         SyncState::On => check(Level::Ok, "RetroArch Cloud Sync to RomM is on"),
-        SyncState::Off => check(
-            Level::Warn,
-            "RetroArch Cloud Sync is off: run 'blowcart retroarch enable' to sync saves",
-        ),
+        // Off is the recommended state: Cloud Sync is experimental (README).
+        SyncState::Off => check(Level::Ok, "RetroArch Cloud Sync is off"),
         SyncState::Elsewhere(u) => check(
             Level::Warn,
             format!("RetroArch Cloud Sync points at {u}, not this RomM"),
