@@ -1586,3 +1586,49 @@ fn dir_fetch_step_5_failure_leaves_game_local() {
     let old = e.paths.system_dir("psx").join("Game.m3u.blowcart-old");
     assert_eq!(fs::read(&old).unwrap(), b"not a placeholder any more");
 }
+
+#[test]
+fn user_folder_during_download_stays_theirs() {
+    let mut server = mockito::Server::new();
+    let files = two_discs();
+    mock_detail(&mut server, &files);
+    for f in &files {
+        mock_file(&mut server, f);
+    }
+    let mut e = psx_game(&files);
+    let rom = e.rom.clone();
+    // On the first rename (swap step 1) the user drops their own folder at
+    // the game's path; step 2 sees the placeholder changed.
+    let first = std::cell::Cell::new(true);
+    let rename = |a: &Path, b: &Path| {
+        fs::rename(a, b)?;
+        if first.replace(false) {
+            fs::remove_file(&rom)?;
+            fs::create_dir(&rom)?;
+            fs::write(rom.join("mine.txt"), b"mine")?;
+        }
+        Ok(())
+    };
+    let env = FetchEnv {
+        swap_rename: &rename,
+        ..FetchEnv::default()
+    };
+    let mut p = Fake::new();
+    let err = fetch_with(
+        &e.paths,
+        &mut e.state,
+        &client(&server),
+        &e.rom,
+        0,
+        &mut p,
+        &env,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("changed while downloading"),
+        "{err:#}"
+    );
+    assert_eq!(status(&e), Status::Remote);
+    assert!(manifest::read(&e.state.manifest_path(7)).unwrap().is_none());
+    assert_eq!(fs::read(e.rom.join("mine.txt")).unwrap(), b"mine");
+}

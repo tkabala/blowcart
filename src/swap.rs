@@ -83,6 +83,20 @@ fn still_ours(dest: &Path, ph: &Placeholder) -> bool {
     matches!(placeholder::read(dest), Ok(Some(p)) if p == *ph)
 }
 
+/// `install_dir` failed after step 4: the folder is in place at `dest`, only
+/// the placeholder's `.blowcart-old` is left. Found with `downcast_ref` on
+/// the error `install_dir` returns.
+#[derive(Debug)]
+pub struct FailedAfterSwap(pub anyhow::Error);
+
+impl std::fmt::Display for FailedAfterSwap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.0)
+    }
+}
+
+impl std::error::Error for FailedAfterSwap {}
+
 /// Replaces the placeholder `ph` at `dest` with the folder `staged`. The
 /// caller holds the game's lock and records state and manifest afterwards.
 /// If the placeholder is not `ph` (before the swap or once the folder is
@@ -117,14 +131,16 @@ pub fn install_dir(staged: &Path, dest: &Path, ph: &Placeholder, env: &SwapEnv) 
         return Err(e).with_context(|| format!("renaming {} to {}", new.display(), dest.display()));
     }
     // 5. The placeholder goes (only a placeholder: never a real file).
-    if !placeholder::is_placeholder(&old) {
-        bail!(
-            "{} is not a placeholder: check it and delete it",
-            old.display()
-        );
-    }
-    fs::remove_file(&old).with_context(|| format!("deleting {}", old.display()))?;
-    Ok(())
+    let step5 = || -> Result<()> {
+        if !placeholder::is_placeholder(&old) {
+            bail!(
+                "{} is not a placeholder: check it and delete it",
+                old.display()
+            );
+        }
+        fs::remove_file(&old).with_context(|| format!("deleting {}", old.display()))
+    };
+    step5().map_err(|e| anyhow::Error::new(FailedAfterSwap(e)))
 }
 
 /// Renames `from` to `to`; across filesystems, copies (every file synced)
@@ -379,6 +395,30 @@ mod tests {
             .to_string();
         assert!(err.contains("Game.m3u.blowcart-old"), "{err}");
         assert_eq!(fs::read_to_string(&old).unwrap(), "real");
+    }
+
+    #[test]
+    fn step5_failure_is_typed() {
+        let (_root, staged, dest) = setup();
+        let old = old_path(&dest);
+        let rename = |a: &Path, b: &Path| {
+            fs::rename(a, b)?;
+            if b == old {
+                fs::write(&old, "real").unwrap();
+            }
+            Ok(())
+        };
+        let env = SwapEnv { rename: &rename };
+        let err = install_dir(&staged, &dest, &ph(100), &env).unwrap_err();
+        assert!(err.downcast_ref::<FailedAfterSwap>().is_some(), "{err:#}");
+        assert!(err.to_string().contains("not a placeholder"), "{err}");
+    }
+
+    #[test]
+    fn early_failure_is_untyped() {
+        let (_root, staged, dest) = setup();
+        let err = install_dir(&staged, &dest, &ph(999), &SwapEnv::default()).unwrap_err();
+        assert!(err.downcast_ref::<FailedAfterSwap>().is_none(), "{err:#}");
     }
 
     fn stage_of(dest: &Path) -> PathBuf {

@@ -221,7 +221,7 @@ pub fn fetch_with(
             state.set_local(ph.rom_id, crate::launch::now())?;
             Ok(Fetched::Ready(p))
         }
-        Err(e) if started && installed_folder(row.layout, rom_path) => {
+        Err(e) if started && e.downcast_ref::<swap::FailedAfterSwap>().is_some() => {
             // The swap failed after step 4: the folder is the game now, only
             // its `.blowcart-old` is left, for recovery to clean.
             if let Err(e) = swap::remove_stamp(rom_path) {
@@ -238,12 +238,6 @@ pub fn fetch_with(
             other
         }
     }
-}
-
-/// A folder game whose folder is in place at `rom_path` (swap step 4 done).
-fn installed_folder(layout: Layout, rom_path: &Path) -> bool {
-    matches!(layout, Layout::M3uDir | Layout::Unpack)
-        && fs::symlink_metadata(rom_path).is_ok_and(|m| m.is_dir())
 }
 
 /// Called with the bytes about to be downloaded: frees space, then marks the
