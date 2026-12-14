@@ -58,7 +58,7 @@ The Ally's RomM is now **5.5.2**. That's the version we test against, and `opena
 - After the emulator exits, `launch` writes the session to a `play_sessions` queue table in `state` (a new schema migration), then tries to send everything queued in one request, with a short timeout (5 s). Rows that come back `created` or `duplicate` are deleted. Rows that come back `error` keep their error text and are retried. A network failure leaves the queue as it is.
 - `sync` also sends the queue. `status` shows how many sessions are waiting.
 - The emulator's exit code is returned whatever happens to the send. Nothing is shown in the window.
-- `device_id`: RomM uses it to show which device played. If the pairing token is device-bound, RomM infers it (Task 0 checks). Otherwise blowcart registers the device once (`POST /api/devices`) and stores the id in its config. My call: that's cheap now, and M6's `setup` needs it anyway.
+- `device_id`: RomM uses it to show which device played. If the pairing token is device-bound, RomM infers it (Task 0 checks). Otherwise blowcart registers the device once (`POST /api/devices`) and stores the id in its own file, `device_id`, next to `token` in the config directory, so `config.toml` is never rewritten by a launch. `login` forgets it. If RomM answers `404` (the device was deleted), blowcart registers again and retries once. My call: that's cheap now, and M6's `setup` needs it anyway.
 
 ## 5. Task 0: device checks (before the parts that depend on them)
 On the Ally, with the user in Game Mode where needed:
