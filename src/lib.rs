@@ -15,6 +15,7 @@ pub mod placeholder;
 pub mod play;
 pub mod progress;
 pub mod recover;
+pub mod retroarch;
 pub mod romm;
 pub mod state;
 pub mod swap;
