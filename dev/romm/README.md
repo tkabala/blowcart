@@ -1,6 +1,6 @@
 # Local RomM test server
 
-A throwaway RomM 5.4.1 (+ MariaDB) used by blowcart's live tests, so real
+A throwaway RomM 5.5.2 (+ MariaDB) used by blowcart's live tests, so real
 downloads can be tested without touching a real RomM library. Binds to
 `127.0.0.1:8085` only. All secrets in `docker-compose.yml` are dev-only.
 
@@ -40,7 +40,7 @@ Client API Tokens section, and create/pair a token to get a code
 (API: `POST /api/client-tokens/{id}/pair`, exchanged via
 `POST /api/client-tokens/exchange`).
 
-## Where RomM 5.4.1 differs from the obvious guess
+## Where RomM 5.5.2 differs from the obvious guess
 
 - `POST /api/users` is guarded by a CSRF double-submit check: GET any endpoint,
   take the `romm_csrftoken` cookie, and send it back as cookie plus

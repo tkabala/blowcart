@@ -1,0 +1,24 @@
+{
+    "results": [
+        {
+            "index": 2,
+            "status": "error",
+            "id": null,
+            "detail": "end_time is too far in the future"
+        },
+        {
+            "index": 1,
+            "status": "duplicate",
+            "id": null,
+            "detail": null
+        },
+        {
+            "index": 0,
+            "status": "created",
+            "id": 1,
+            "detail": null
+        }
+    ],
+    "created_count": 1,
+    "skipped_count": 2
+}

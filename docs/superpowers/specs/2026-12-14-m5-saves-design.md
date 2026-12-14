@@ -44,7 +44,7 @@ The Ally's RomM is now **5.5.2**. That's the version we test against, and `opena
 
 ### 4.2 `blowcart retroarch enable | disable`
 - Edits EmuDeck's RetroArch config. On SteamOS that's the Flatpak one: `~/.var/app/org.libretro.RetroArch/config/retroarch/retroarch.cfg`.
-- `enable` sets `cloud_sync_enable = "true"`, `cloud_sync_driver = "webdav"`, `cloud_sync_url = "<romm>/api/sync/retroarch/"`, and the credentials Task 0 found to work. Saves only: `cloud_sync_sync_saves` on, configs and system off (a device's config must not overwrite another's). States are my call, off: RomM keeps states separately, and they can be added later.
+- `enable` sets `cloud_sync_enable = "true"`, `cloud_sync_driver = "webdav"`, `webdav_url = "<romm>/api/sync/retroarch/"`, `webdav_username` and `webdav_password` (see §5.1). Saves only: `cloud_sync_sync_saves` on, configs and system off (a device's config must not overwrite another's). States are my call, off: RomM keeps states separately, and they can be added later.
 - `cloud_sync_destructive` stays `false`.
 - Before the first change it backs up the file (`retroarch.cfg.pre-blowcart`). It changes only these keys and keeps every other line, comment and ordering. Running it twice changes nothing.
 - RetroArch rewrites its config when it exits. So if RetroArch is running, the command refuses with a message instead of writing a change RetroArch would overwrite.
@@ -70,6 +70,22 @@ On the Ally, with the user in Game Mode where needed:
 6. Whether the pairing token is device-bound (whether RomM infers `device_id` for play sessions).
 
 Findings go into this spec before the tasks that use them are built.
+
+### 5.1 Findings (2026-12-14)
+- **Credentials: variant B.** RomM's Basic auth only accepts a RomM username and password (`_basic_auth_user` in `handler/auth/hybrid_auth.py`, 5.5.2). The blowcart token as a Basic password gives `401`, with any username or with the real one. A Bearer token gives `207`, but RetroArch can't send one. So `retroarch enable` needs the user's RomM username and password. The password is stored in plain text in `retroarch.cfg`.
+- **RetroArch 1.22.2 keys** (from `configuration.c` at tag v1.22.2):
+  - URL and credentials: `webdav_url`, `webdav_username`, `webdav_password`. There is no `cloud_sync_url`.
+  - `cloud_sync_enable` and `cloud_sync_driver`.
+  - Toggles, with their defaults: `cloud_sync_destructive` (false), `cloud_sync_sync_saves` (true), `cloud_sync_sync_configs` (**true**), `cloud_sync_sync_thumbs` (false), `cloud_sync_sync_system` (false), `cloud_sync_sync_mode` (automatic).
+  - RetroArch only writes keys whose value differs from the default. That's why the Ally's file has only `cloud_sync_enable`, `cloud_sync_driver` and `cloud_sync_destructive`.
+- **RomM registers RetroArch itself.** On the first WebDAV sync, RomM creates one device per user called "RetroArch".
+- **The token isn't device-bound: variant "unbound".** A session posted with the Ally's token and no `device_id` is stored with `device_id = null`. blowcart registers its device once.
+- **`POST /api/play-sessions` (201):**
+  - Results come back **out of order** and must be matched by `index`.
+  - A repeated session, even within the same request, is `duplicate`.
+  - An unknown `rom_id` is accepted (`created`).
+  - An `end_time` ahead of the server's clock is `error`, with the detail `"end_time is too far in the future"`. It succeeds on a later retry, once the server's clock has caught up.
+- **Moved to Task 6** (device verification with the user in Game Mode): checking that saves land under the right game (single-file and `Chrono Cross.m3u`), that a save comes back down, and what RetroArch does on a conflict. None of these change the code.
 
 ## 6. Parent spec changes
 - §3.2: RomM 5.5.2. The WebDAV endpoint is `/api/sync/retroarch/`. Play sessions are sent through `POST /api/play-sessions`.
